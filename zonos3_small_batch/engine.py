@@ -73,7 +73,7 @@ def resolve_tts_artifact(
     files = list(TTS_ONLY_FILES) + [EXPERT_FILES[precision]]
     if zac_variant in ("keep2", "keep2_plain"):
         files.remove("codec_decoder.safetensors")  # don't even download 2.07 GB full_mr if using keep2!
-    allow = [f"zonos3/{f}" for f in files]
+    allow = ["config.json"] + [f"zonos3/{f}" for f in files]
     return Path(snapshot_download(repo_id=str(artifact), revision=revision, allow_patterns=allow)) / "zonos3"
 
 

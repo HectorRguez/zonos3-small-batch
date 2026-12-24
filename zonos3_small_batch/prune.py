@@ -230,7 +230,10 @@ def prune_nvfp4_checkpoint(
         "router_bias_mask_value": PRUNED_BIAS_VALUE,
         "disabled_capabilities": disabled,
     }
-    (dst_dir / "config.json").write_text(json.dumps(cfg_meta, indent=2) + "\n", encoding="utf-8")
+    cfg_text = json.dumps(cfg_meta, indent=2) + "\n"
+    (dst_dir / "config.json").write_text(cfg_text, encoding="utf-8")
+    # Also write root config.json so Hugging Face Hub tracks downloads for this repository
+    (dst_root_p / "config.json").write_text(cfg_text, encoding="utf-8")
 
     # 5. Write manifest.json (SHA-256 + byte counts of all files in zonos3/)
     manifest = {}
