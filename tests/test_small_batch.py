@@ -240,6 +240,37 @@ def test_helpers():
     assert id_seed("a") != id_seed("b")
 
 
+def test_sm120_e2m1_dequant_and_32gb_budget():
+    from zonos3_small_batch.sm120_ops import e2m1_nibbles_to_bf16_bits_ref
+
+    codes = torch.arange(16, dtype=torch.uint8)
+    got = e2m1_nibbles_to_bf16_bits_ref(codes).float().tolist()
+    expected = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0]
+    assert got == expected
+    assert math.copysign(1.0, got[8]) == -1.0
+
+    # 32 GB RTX 5090 budget with pruned 42.5B checkpoint (24.8 GiB) + keep2 + fp16 GDN at B=64
+    cfg = SimpleNamespace(
+        gdn_layers=list(range(36)),
+        attn_layers=list(range(12)),
+        gdn_v_heads=24,
+        gdn_head_dim=128,
+        gdn_conv_dim=2048,
+        n_kv_heads=4,
+        head_dim=128,
+    )
+    pages = auto_kv_pages(
+        int(31.4 * (1 << 30)),
+        cfg,
+        max_batch=64,
+        precision="nvfp4",
+        zac_variant="keep2",
+        gdn_dtype="fp16",
+        weights_gib_override=24.8,
+    )
+    assert pages >= 500
+
+
 def test_pruning_mask_and_physical_checkpoint_slice(tmp_path: Path):
     """Verify build_pruning_mask, physical NVFP4 slicing, router_bias masking, and remap bijection."""
     import json

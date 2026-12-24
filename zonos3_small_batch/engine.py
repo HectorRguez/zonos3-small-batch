@@ -279,11 +279,13 @@ def auto_kv_pages(
     zac_variant: str = "full",
     gdn_dtype: str = "fp32",
     max_frames: int = 1000,
-    reserve_gib: float = 5.0,
+    reserve_gib: float | None = None,
     weights_gib_override: float | None = None,
 ) -> int:
     """Pick safe kv_pages fitting in free VRAM after weights, GDN states, codec, and workspaces."""
     gib = 1 << 30
+    if reserve_gib is None:
+        reserve_gib = 2.0 if (free_bytes / gib) < 40.0 else 5.0
     weights_gib = (
         float(weights_gib_override)
         if weights_gib_override is not None
@@ -382,6 +384,9 @@ class BatchEngine:
 
         self.device = torch.device("cuda", device)
         torch.cuda.set_device(self.device)
+        from .sm120_ops import install_sm120_patches
+
+        install_sm120_patches(self.device)
         self.precision = precision
         self.zac_variant = zac_variant
         self.gdn_dtype = gdn_dtype
@@ -458,6 +463,10 @@ class BatchEngine:
 
         # 2. Size KV pages from free VRAM and load OfflineBatchLM + FastZacDecoder
         free_b, _ = torch.cuda.mem_get_info(self.device)
+        if free_b < 40 * (1 << 30):
+            # Keep prefill & vocoder workspaces compact on 32 GB cards
+            max_prefill_rows = min(max_prefill_rows, 2048)
+            vocoder_batch_frames = min(vocoder_batch_frames, 1024)
         if kv_pages is None:
             w_gib = None
             exp_f = self.artifact / EXPERT_FILES.get(precision, "")
@@ -556,19 +565,24 @@ class BatchEngine:
                 log.warning("stop callback raised (%s); ignoring and continuing", exc)
                 return False
 
-        # Start vocoder warmup in background IMMEDIATELY so it overlaps with CPU textnorm + initial prefill!
+        # Start vocoder warmup: run synchronously on non-Hopper GPUs (PyTorch SDPA context manager mutates
+        # global backend flags), or overlap on a background thread on Hopper where fused CuTe trunk is used.
         voc_warm_err: list[BaseException] = []
         voc_warm_thread: threading.Thread | None = None
         if not self._voc_warmed:
-            def _warm_voc() -> None:
-                try:
-                    self.vocoder.warmup()
-                    self._voc_warmed = True
-                except BaseException as exc:
-                    voc_warm_err.append(exc)
+            if not getattr(self.vocoder.model, "uses_fused_trunk", True):
+                self.vocoder.warmup()
+                self._voc_warmed = True
+            else:
+                def _warm_voc() -> None:
+                    try:
+                        self.vocoder.warmup()
+                        self._voc_warmed = True
+                    except BaseException as exc:
+                        voc_warm_err.append(exc)
 
-            voc_warm_thread = threading.Thread(target=_warm_voc, name="z3-voc-warm", daemon=True)
-            voc_warm_thread.start()
+                voc_warm_thread = threading.Thread(target=_warm_voc, name="z3-voc-warm", daemon=True)
+                voc_warm_thread.start()
 
         # 1. Validate IDs, normalize & tokenize passages on CPU
         t_norm0 = time.monotonic()
@@ -763,6 +777,7 @@ class BatchEngine:
                             in_flight_voc -= 1
                             requeue_cv.notify_all()
             except BaseException as exc:
+                log.exception("Vocoder thread failed")
                 voc_err.append(exc)
                 with requeue_cv:
                     in_flight_voc = 0

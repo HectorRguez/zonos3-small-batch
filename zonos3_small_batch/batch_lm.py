@@ -76,12 +76,15 @@ class OfflineBatchLM:
         # Optional fp16 / bf16 GDN state compression (halves GDN VRAM & GDN HBM traffic!)
         if gdn_dtype in ("fp16", "bf16"):
             dt = torch.float16 if gdn_dtype == "fp16" else torch.bfloat16
-            self.seg.gdn_state = torch.zeros_like(self.seg.gdn_state, dtype=dt)
+            if self.seg.gdn_state.dtype != dt:
+                shape = self.seg.gdn_state.shape
+                self.seg.gdn_state = torch.empty(0, dtype=dt, device=self.device)
+                torch.cuda.empty_cache()
+                self.seg.gdn_state = torch.zeros(shape, dtype=dt, device=self.device)
             from zonos3.kernels import gdn as gdn_mod
             from .gdn_fast import gdn_step_any
 
             gdn_mod.gdn_step = gdn_step_any
-            torch.cuda.empty_cache()
 
         # Last slot & last KV page are dedicated scratch padding targets for sparse graph buckets
         self.scratch_slot = max_batch
@@ -175,14 +178,20 @@ class OfflineBatchLM:
         from zonos3.lm import AUDIO, LM, TEXT, LayerWeights, Segment, _load
 
         artifact_p = Path(artifact)
+        dev = torch.device("cuda", device)
+        from .sm120_ops import install_sm120_patches, prepare_sm120_nvfp4_weights
+
+        use_sm120 = install_sm120_patches(dev)
         orig_seg_init = Segment.__init__
         if gdn_dtype in ("fp16", "bf16"):
             dt = torch.float16 if gdn_dtype == "fp16" else torch.bfloat16
 
             def _patched_seg_init(self_seg, cfg, dev, first, last, slots, kvp):
                 orig_seg_init(self_seg, cfg, dev, first, last, slots, kvp)
-                self_seg.gdn_state = torch.zeros_like(self_seg.gdn_state, dtype=dt)
+                shape = self_seg.gdn_state.shape
+                self_seg.gdn_state = torch.empty(0, dtype=dt, device=dev)
                 torch.cuda.empty_cache()
+                self_seg.gdn_state = torch.zeros(shape, dtype=dt, device=dev)
 
             Segment.__init__ = _patched_seg_init
         try:
@@ -191,12 +200,9 @@ class OfflineBatchLM:
                 with safetensors.open(artifact_p / "lm_dense.safetensors") as _dprobe:
                     has_pruned_or_tts_only = ("head.text" not in _dprobe) or ("l1.expert_remap" in _dprobe)
 
-            if precision == "nvfp4" and (nvfp4_cache_path is not None or has_pruned_or_tts_only):
-                from .nvfp4_cache import load_or_build_repacked_nvfp4
-
+            if precision == "nvfp4" and (use_sm120 or nvfp4_cache_path is not None or has_pruned_or_tts_only):
                 meta = json.loads((artifact_p / "config.json").read_text())
                 cfg = ModelConfig.from_params(meta["model"])
-                dev = torch.device("cuda", device)
                 seg = Segment(cfg, dev, 0, cfg.n_layers, max_batch + 1, kv_pages + 1)
                 lm = LM(cfg, [seg], max_batch + 1, kv_pages + 1, max_prefill_rows)
                 remaps: dict[int, torch.Tensor] = {}
@@ -225,7 +231,23 @@ class OfflineBatchLM:
                             if f"l{l}.expert_remap" in dense:
                                 remaps[l] = g("expert_remap").to(torch.int32)
                         seg.layers[l] = w
-                if nvfp4_cache_path is not None:
+                if use_sm120:
+                    with safetensors.open(artifact_p / "lm_experts_nvfp4.safetensors") as experts:
+                        for l in range(seg.first, seg.last):
+                            if cfg.is_moe(l):
+                                seg.layers[l].nvfp4 = prepare_sm120_nvfp4_weights(
+                                    experts.read(f"l{l}.w13.packed"),
+                                    experts.read(f"l{l}.w13.block_scale"),
+                                    experts.read(f"l{l}.w13.global_scale"),
+                                    experts.read(f"l{l}.w2.packed"),
+                                    experts.read(f"l{l}.w2.block_scale"),
+                                    experts.read(f"l{l}.w2.global_scale"),
+                                    device=dev,
+                                    interleaved_up_gate=True,
+                                )
+                elif nvfp4_cache_path is not None:
+                    from .nvfp4_cache import load_or_build_repacked_nvfp4
+
                     load_or_build_repacked_nvfp4(
                         lm, artifact_p / "lm_experts_nvfp4.safetensors", Path(nvfp4_cache_path), dev
                     )
@@ -277,31 +299,42 @@ class OfflineBatchLM:
         )
 
     def _install_moe_hook(self) -> None:
-        """Install NVFP4 MoE dispatch hook for pruned expert remapping and/or explicit `moe_mode` overrides."""
+        """Install NVFP4 MoE dispatch hook for SM120, pruned expert remapping, and/or explicit `moe_mode`."""
         has_remap = any(
             getattr(w, "nvfp4", None) is not None and "expert_remap" in w.nvfp4
             for w in self.seg.layers.values()
         )
-        if self.moe_mode == "auto" and not has_remap:
+        has_sm120 = any(
+            getattr(w, "nvfp4", None) is not None and w.nvfp4.get("sm120")
+            for w in self.seg.layers.values()
+        )
+        if self.moe_mode == "auto" and not has_remap and not has_sm120:
             return
         from zonos3.kernels import experts as ex_mod
         from zonos3.kernels.nvfp4_moe import MAX_TOKENS, nvfp4_moe_forward
         from zonos3.kernels.nvfp4_moe_prefill import nvfp4_moe_grouped_prefill
-        from zonos3.kernels.router import route
+        from zonos3.kernels import router as router_mod
         from zonos3.nvfp4 import GROUPED_PREFILL_MIN_TOKENS
+        from .sm120_ops import sm120_nvfp4_moe_forward
 
         mode = self.moe_mode
 
         def patched_nvfp4_expert_ffn(raw, rstd, bias, prepared, ws, out, *, latent_up=None, residual=None):
             n = raw.shape[0]
             w, ids = ws.w[:n], ws.ids[:n]
-            route(raw, rstd, bias, w, ids)
+            router_mod.route(raw, rstd, bias, w, ids)
             remap = prepared.get("expert_remap")
             if remap is not None:
-                ids.copy_(remap[ids.to(torch.long)])
+                mapped = remap[ids.to(torch.long)]
+                valid = mapped >= 0
+                ids.copy_(mapped.clamp_min(0))
+                w.mul_(valid.to(w.dtype))
             latent = ws.x_routed.shape[1]
             x = ws.x_routed[:n]
             x.copy_(raw[:, :latent])
+            if prepared.get("sm120"):
+                sm120_nvfp4_moe_forward(x, ids, w, prepared, latent_up_weight=latent_up, residual=residual, out=out)
+                return out
             if mode == "grouped" and latent_up is None:
                 nvfp4_moe_grouped_prefill(x, ids, w, prepared, out=out)
             elif mode == "chunked" and latent_up is None:
