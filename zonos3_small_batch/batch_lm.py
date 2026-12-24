@@ -186,7 +186,12 @@ class OfflineBatchLM:
 
             Segment.__init__ = _patched_seg_init
         try:
-            if precision == "nvfp4" and nvfp4_cache_path is not None:
+            has_pruned_or_tts_only = False
+            if precision == "nvfp4":
+                with safetensors.open(artifact_p / "lm_dense.safetensors") as _dprobe:
+                    has_pruned_or_tts_only = ("head.text" not in _dprobe) or ("l1.expert_remap" in _dprobe)
+
+            if precision == "nvfp4" and (nvfp4_cache_path is not None or has_pruned_or_tts_only):
                 from .nvfp4_cache import load_or_build_repacked_nvfp4
 
                 meta = json.loads((artifact_p / "config.json").read_text())
@@ -194,12 +199,15 @@ class OfflineBatchLM:
                 dev = torch.device("cuda", device)
                 seg = Segment(cfg, dev, 0, cfg.n_layers, max_batch + 1, kv_pages + 1)
                 lm = LM(cfg, [seg], max_batch + 1, kv_pages + 1, max_prefill_rows)
+                remaps: dict[int, torch.Tensor] = {}
                 with safetensors.open(artifact_p / "lm_dense.safetensors") as dense:
                     lm.emb_a0 = _load(dense, "emb.audio0", dev)
                     lm.emb_a1 = _load(dense, "emb.audio1", dev)
                     lm.emb_t = _load(dense, "emb.text", dev)
                     lm.out_norm = _load(dense, "out_norm", dev)
-                    lm.head = {AUDIO: _load(dense, "head.audio", dev), TEXT: _load(dense, "head.text", dev)}
+                    lm.head = {AUDIO: _load(dense, "head.audio", dev)}
+                    if "head.text" in dense:
+                        lm.head[TEXT] = _load(dense, "head.text", dev)
                     seg.queries = _load(dense, "queries", dev)
                     for l in range(seg.first, seg.last):
                         g = lambda name: _load(dense, f"l{l}.{name}", dev)  # noqa: E731
@@ -214,10 +222,37 @@ class OfflineBatchLM:
                             w.temp_abs = g("temp_abs")
                         if cfg.is_moe(l):
                             w.router_bias = g("router_bias")
+                            if f"l{l}.expert_remap" in dense:
+                                remaps[l] = g("expert_remap").to(torch.int32)
                         seg.layers[l] = w
-                load_or_build_repacked_nvfp4(
-                    lm, artifact_p / "lm_experts_nvfp4.safetensors", Path(nvfp4_cache_path), dev
-                )
+                if nvfp4_cache_path is not None:
+                    load_or_build_repacked_nvfp4(
+                        lm, artifact_p / "lm_experts_nvfp4.safetensors", Path(nvfp4_cache_path), dev
+                    )
+                else:
+                    from zonos3.kernels.nvfp4_moe import prepare_nvfp4_moe_weights, set_next_weight_prefetch
+                    from zonos3.kernels.nvfp4_moe_prefill import nvfp4_moe_prefill_workspace
+
+                    nvfp4_moe_prefill_workspace(dev)
+                    with safetensors.open(artifact_p / "lm_experts_nvfp4.safetensors") as experts:
+                        for l in range(seg.first, seg.last):
+                            if cfg.is_moe(l):
+                                seg.layers[l].nvfp4 = prepare_nvfp4_moe_weights(
+                                    experts.read(f"l{l}.w13.packed"),
+                                    experts.read(f"l{l}.w13.block_scale"),
+                                    experts.read(f"l{l}.w13.global_scale"),
+                                    experts.read(f"l{l}.w2.packed"),
+                                    experts.read(f"l{l}.w2.block_scale"),
+                                    experts.read(f"l{l}.w2.global_scale"),
+                                    device=dev,
+                                    interleaved_up_gate=True,
+                                )
+                    for l in range(seg.first, seg.last - 1):
+                        if cfg.is_moe(l):
+                            set_next_weight_prefetch(seg.layers[l].nvfp4, seg.layers[l + 1].mixer_in)
+                for l, rmap in remaps.items():
+                    if seg.layers[l].nvfp4 is not None:
+                        seg.layers[l].nvfp4["expert_remap"] = rmap
                 lm._init_runtime()
             else:
                 lm = LM.load(
@@ -242,13 +277,18 @@ class OfflineBatchLM:
         )
 
     def _install_moe_hook(self) -> None:
-        """Allow explicit benchmarking of nvfp4 MoE dispatch modes (`auto`, `grouped`, `chunked`)."""
-        if self.moe_mode == "auto":
+        """Install NVFP4 MoE dispatch hook for pruned expert remapping and/or explicit `moe_mode` overrides."""
+        has_remap = any(
+            getattr(w, "nvfp4", None) is not None and "expert_remap" in w.nvfp4
+            for w in self.seg.layers.values()
+        )
+        if self.moe_mode == "auto" and not has_remap:
             return
         from zonos3.kernels import experts as ex_mod
         from zonos3.kernels.nvfp4_moe import MAX_TOKENS, nvfp4_moe_forward
         from zonos3.kernels.nvfp4_moe_prefill import nvfp4_moe_grouped_prefill
         from zonos3.kernels.router import route
+        from zonos3.nvfp4 import GROUPED_PREFILL_MIN_TOKENS
 
         mode = self.moe_mode
 
@@ -256,6 +296,9 @@ class OfflineBatchLM:
             n = raw.shape[0]
             w, ids = ws.w[:n], ws.ids[:n]
             route(raw, rstd, bias, w, ids)
+            remap = prepared.get("expert_remap")
+            if remap is not None:
+                ids.copy_(remap[ids.to(torch.long)])
             latent = ws.x_routed.shape[1]
             x = ws.x_routed[:n]
             x.copy_(raw[:, :latent])
@@ -265,10 +308,12 @@ class OfflineBatchLM:
                 for first in range(0, n, MAX_TOKENS):
                     last = min(n, first + MAX_TOKENS)
                     nvfp4_moe_forward(x[first:last], ids[first:last], w[first:last], prepared, out=out[first:last])
+            elif n >= GROUPED_PREFILL_MIN_TOKENS:
+                nvfp4_moe_grouped_prefill(x, ids, w, prepared, out=out)
             elif n <= MAX_TOKENS:
                 nvfp4_moe_forward(x, ids, w, prepared, latent_up_weight=latent_up, residual=residual, out=out)
             else:
-                nvfp4_moe_grouped_prefill(x, ids, w, prepared, out=out)
+                nvfp4_moe_forward(x, ids, w, prepared, out=out)
             return out
 
         ex_mod.nvfp4_expert_ffn = patched_nvfp4_expert_ffn

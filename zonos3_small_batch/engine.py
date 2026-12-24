@@ -280,10 +280,15 @@ def auto_kv_pages(
     gdn_dtype: str = "fp32",
     max_frames: int = 1000,
     reserve_gib: float = 5.0,
+    weights_gib_override: float | None = None,
 ) -> int:
     """Pick safe kv_pages fitting in free VRAM after weights, GDN states, codec, and workspaces."""
     gib = 1 << 30
-    weights_gib = {"nvfp4": 34.7, "q8": 59.1}.get(precision, 35.0)
+    weights_gib = (
+        float(weights_gib_override)
+        if weights_gib_override is not None
+        else {"nvfp4": 34.7, "q8": 59.1}.get(precision, 35.0)
+    )
     zac_gib = 0.45 if zac_variant in ("keep2", "keep2_plain") else 2.1
     n_gdn = len(cfg.gdn_layers)
     state_b = 2 if gdn_dtype in ("fp16", "bf16") else 4
@@ -454,6 +459,12 @@ class BatchEngine:
         # 2. Size KV pages from free VRAM and load OfflineBatchLM + FastZacDecoder
         free_b, _ = torch.cuda.mem_get_info(self.device)
         if kv_pages is None:
+            w_gib = None
+            exp_f = self.artifact / EXPERT_FILES.get(precision, "")
+            den_f = self.artifact / "lm_dense.safetensors"
+            if exp_f.is_file() and den_f.is_file():
+                w_gib = (exp_f.stat().st_size + den_f.stat().st_size) / float(1 << 30)
+            reserve = 2.0 if (free_b / float(1 << 30)) < 40.0 else 5.0
             kv_pages = auto_kv_pages(
                 free_b,
                 self.cfg,
@@ -462,6 +473,8 @@ class BatchEngine:
                 zac_variant=zac_variant,
                 gdn_dtype=gdn_dtype,
                 max_frames=max_frames,
+                reserve_gib=reserve,
+                weights_gib_override=w_gib,
             )
         self.kv_pages = kv_pages
 

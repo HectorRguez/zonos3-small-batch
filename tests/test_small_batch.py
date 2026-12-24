@@ -238,3 +238,114 @@ def test_helpers():
     assert 32 in default_bucket_ladder(128)
     assert default_bucket_ladder(640) == (32, 128, 256, 384, 512, 640)
     assert id_seed("a") != id_seed("b")
+
+
+def test_pruning_mask_and_physical_checkpoint_slice(tmp_path: Path):
+    """Verify build_pruning_mask, physical NVFP4 slicing, router_bias masking, and remap bijection."""
+    import json
+    from safetensors.torch import save_file
+    from zonos3_small_batch.prune import (
+        PRUNED_BIAS_VALUE,
+        build_pruning_mask,
+        prune_nvfp4_checkpoint,
+        verify_pruned_checkpoint,
+    )
+
+    # 1. Variable-K mask test: layer 0 has high entropy, layer 1 is concentrated
+    rng = np.random.default_rng(42)
+    imp = np.zeros((4, 32), dtype=np.float64)
+    imp[0] = rng.uniform(0.5, 1.0, size=32)  # uniform/high entropy
+    imp[1, :10] = rng.uniform(5.0, 10.0, size=10)  # concentrated
+    imp[2, :16] = rng.uniform(2.0, 4.0, size=16)
+    imp[3, :12] = rng.uniform(3.0, 6.0, size=12)
+
+    mask = build_pruning_mask(imp, target_avg_experts=16, min_per_layer=8)
+    assert mask.shape == (4, 32)
+    assert int(mask.sum()) == 4 * 16
+    assert (mask.sum(axis=1) >= 8).all()
+    # Concentrated layers should receive the top active experts while preserving floor
+    assert mask[1, :10].all()
+
+    # 2. Synthetic mini checkpoint physical prune & verify
+    src = tmp_path / "src_zonos3"
+    src.mkdir()
+    cfg = {
+        "format": 1,
+        "experts": ["nvfp4", "q8"],
+        "model": {
+            "n_layers": 5,
+            "moe_start_from_layer": 1,
+            "moe_end_from_layer": 0,
+            "moe_n_experts": 32,
+            "moe_router_topk": 4,
+            "dim": 16,
+        },
+    }
+    (src / "config.json").write_text(json.dumps(cfg))
+    (src / "tokenizer.json").write_text("{}")
+
+    dense = {
+        "head.audio": torch.randn(16, 16, dtype=torch.bfloat16),
+        "head.text": torch.randn(16, 16, dtype=torch.bfloat16),
+        "emb.text": torch.randn(16, 16, dtype=torch.bfloat16),
+    }
+    experts = {}
+    for l in range(1, 5):
+        dense[f"l{l}.router_bias"] = torch.randn(32, dtype=torch.float32)
+        experts[f"l{l}.w13.packed"] = torch.randint(0, 255, (32, 8, 4), dtype=torch.uint8)
+        experts[f"l{l}.w13.block_scale"] = torch.ones((32, 8, 1), dtype=torch.float8_e4m3fn)
+        experts[f"l{l}.w13.global_scale"] = torch.linspace(0.5, 2.0, 32, dtype=torch.float32)
+        experts[f"l{l}.w2.packed"] = torch.randint(0, 255, (32, 4, 4), dtype=torch.uint8)
+        experts[f"l{l}.w2.block_scale"] = torch.ones((32, 4, 1), dtype=torch.float8_e4m3fn)
+        experts[f"l{l}.w2.global_scale"] = torch.linspace(0.25, 1.5, 32, dtype=torch.float32)
+
+    save_file(dense, str(src / "lm_dense.safetensors"))
+    save_file(experts, str(src / "lm_experts_nvfp4.safetensors"))
+
+    dst = tmp_path / "dst_pruned"
+    pman = prune_nvfp4_checkpoint(src, dst, mask, include_full_decoder=False)
+    assert pman["pruning"]["total_experts_kept"] == 64
+    assert pman["pruning"]["avg_experts_per_layer"] == 16.0
+    v = verify_pruned_checkpoint(dst)
+    assert v["verified"] is True
+
+    # Verify router masking + remap yields exact original weights for every kept expert!
+    from safetensors import safe_open
+
+    with safe_open(str(dst / "zonos3" / "lm_dense.safetensors"), framework="pt", device="cpu") as df, \
+            safe_open(str(dst / "zonos3" / "lm_experts_nvfp4.safetensors"), framework="pt", device="cpu") as ef:
+        for li, l in enumerate(range(1, 5)):
+            rb = df.get_tensor(f"l{l}.router_bias")
+            remap = df.get_tensor(f"l{l}.expert_remap")
+            logits = torch.randn(3, 32)
+            # Upstream route selects top-k of (logit - bias)
+            top_ids = torch.topk(logits - rb[None, :], k=4, dim=-1).indices
+            assert (remap[top_ids] >= 0).all()
+            compact_ids = remap[top_ids]
+            # Compact slice must equal original expert tensors bit-for-bit!
+            orig_w13 = experts[f"l{l}.w13.packed"][top_ids]
+            pruned_w13 = ef.get_tensor(f"l{l}.w13.packed")[compact_ids]
+            assert torch.equal(orig_w13, pruned_w13)
+            assert bool((rb[remap < 0] == PRUNED_BIAS_VALUE).all().item())
+
+    # 3. Verify auto_kv_pages fits pruned 21.3 GiB model cleanly in 32 GB VRAM at B=64
+    cfg_ns = SimpleNamespace(
+        gdn_layers=list(range(36)),
+        attn_layers=list(range(12)),
+        gdn_v_heads=24,
+        gdn_head_dim=128,
+        gdn_conv_dim=6144,
+        n_kv_heads=4,
+        head_dim=128,
+    )
+    kvp = auto_kv_pages(
+        int(31.2 * (1 << 30)),
+        cfg_ns,
+        max_batch=64,
+        precision="nvfp4",
+        zac_variant="keep2",
+        gdn_dtype="fp16",
+        reserve_gib=2.0,
+        weights_gib_override=24.8,
+    )
+    assert kvp >= 512
