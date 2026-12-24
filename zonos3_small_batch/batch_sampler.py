@@ -7,7 +7,12 @@ allowing K back-to-back GPU decode steps with ZERO host syncs and ZERO per-step 
 """
 from __future__ import annotations
 
+import logging
+
 import torch
+
+_log = logging.getLogger(__name__)
+_CUTE_IMPORT_ERROR: str | None = None
 
 N_CODEBOOKS = 10
 EOA = 4096
@@ -248,8 +253,10 @@ try:
         )
 
     _HAVE_CUTE = True
-except Exception:
+except Exception as _exc:
     _HAVE_CUTE = False
+    _CUTE_IMPORT_ERROR = repr(_exc)
+    _log.warning("CuTe batch sampler kernels unavailable (%s); using PyTorch fallback", _CUTE_IMPORT_ERROR)
 
 
 def prep_step_controls(

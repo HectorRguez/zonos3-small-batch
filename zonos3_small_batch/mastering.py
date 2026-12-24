@@ -1,12 +1,11 @@
-"""In-process audio mastering (60 Hz RBJ highpass -> static gain -> 4x true-peak lookahead limiter)
-and atomic PCM16 WAV writer, matching cpp/zonos3-batch.cpp."""
+"""In-process audio mastering (60 Hz RBJ highpass -> static gain -> 4x true-peak lookahead limiter),
+lead-in silence measurement, and atomic PCM16 WAV writer, matching cpp/zonos3-batch.cpp."""
 from __future__ import annotations
 
 import hashlib
 import math
 import os
 import struct
-from collections import deque
 from pathlib import Path
 
 import numpy as np
@@ -49,6 +48,21 @@ def _build_true_peak_fir() -> np.ndarray:
 _TRUE_PEAK_FIR = _build_true_peak_fir()
 
 
+def measure_lead_in_ms(pcm: np.ndarray, sr: int = SAMPLE_RATE, threshold: float = 0.015) -> float:
+    """Return milliseconds of leading silence before speech crosses `threshold`."""
+    arr = np.asarray(pcm)
+    if arr.size == 0:
+        return 0.0
+    if arr.dtype == np.int16:
+        thr = int(round(threshold * 32767.0))
+        idx = np.flatnonzero(np.abs(arr.astype(np.int32)) > thr)
+    else:
+        idx = np.flatnonzero(np.abs(arr.astype(np.float32, copy=False)) > threshold)
+    if idx.size == 0:
+        return float(arr.size) * 1000.0 / sr
+    return float(idx[0]) * 1000.0 / sr
+
+
 def soft_limit(x: np.ndarray, threshold: float = 0.99) -> np.ndarray:
     """Gentle clip guard (tanh knee above threshold) matching zonos3_soft_limit."""
     peak = float(np.max(np.abs(x))) if x.size else 0.0
@@ -61,6 +75,74 @@ def soft_limit(x: np.ndarray, threshold: float = 0.99) -> np.ndarray:
     excess = (np.abs(out[mask]) - threshold) / headroom
     out[mask] = s * (threshold + headroom * np.tanh(excess))
     return out
+
+
+def _sliding_min_forward(req: np.ndarray, la: int) -> np.ndarray:
+    """Exact forward sliding minimum: out[i] = min(req[i : min(n, i + la + 1)]).
+
+    Uses Van Herk / Gil-Werman prefix-suffix block minimums in vectorized C/NumPy (~100x faster
+    than a Python deque loop and releases the GIL for worker threads).
+    """
+    n = req.shape[0]
+    w = la + 1
+    if w <= 1 or n <= 1:
+        return req.copy()
+    # Pad on the right so length is a multiple of w (with req[-1], matching clamping want = min(n-1, i+la))
+    pad = (w - (n % w)) % w + w  # extra block ensures i + w - 1 is always in bounds
+    ext = np.empty(n + pad, dtype=np.float32)
+    ext[:n] = req
+    ext[n:] = req[-1]
+    nb = ext.shape[0] // w
+    blocks = ext.reshape(nb, w)
+    # prefix_min[b, k] = min(blocks[b, 0..k])
+    prefix_min = np.minimum.accumulate(blocks, axis=1)
+    # suffix_min[b, k] = min(blocks[b, k..w-1])
+    suffix_min = np.minimum.accumulate(blocks[:, ::-1], axis=1)[:, ::-1]
+    # Window [i .. i + w - 1] starting at (b, k) spans suffix[b, k] and (if k > 0) prefix[b + 1, k - 1].
+    out = suffix_min[:-1].copy()
+    out[:, 1:] = np.minimum(out[:, 1:], prefix_min[1:, :-1])
+    return out.reshape(-1)[:n].copy()
+
+
+def _release_envelope(g1: np.ndarray, rel: float) -> np.ndarray:
+    """Exact 1-pole release smoother: r[i] = min(g1[i], r[i-1] + (1 - r[i-1]) * rel), r[-1] = 1.0.
+
+    Rewritten in reduction space d[i] = 1 - g1[i], y[i] = 1 - r[i]:
+        y[i] = max(d[i], a * y[i-1]),  where a = 1 - rel.
+    Solved via exact block-parallel max-plus scan (B=1024 -> a^B ~ 0.63, zero overflow/underflow).
+    """
+    n = g1.shape[0]
+    if n == 0:
+        return g1.copy()
+    a = 1.0 - rel
+    d = np.maximum(0.0, 1.0 - g1.astype(np.float64))
+    block = 1024
+    nb = (n + block - 1) // block
+    pad = nb * block - n
+    if pad:
+        d_pad = np.empty(nb * block, dtype=np.float64)
+        d_pad[:n] = d
+        d_pad[n:] = 0.0
+    else:
+        d_pad = d
+    d_blk = d_pad.reshape(nb, block)
+    p = a ** np.arange(block, dtype=np.float64)  # [1, a, a^2, ..., a^(B-1)]
+    inv_p = 1.0 / p
+    # Local scan within each block assuming carry_in = 0
+    local_y = np.maximum.accumulate(d_blk * inv_p[None, :], axis=1) * p[None, :]
+    # Propagate only block-boundary carries (nb is ~400 for a 10s clip -> <0.05ms in Python)
+    a_blk = a ** block
+    carries = np.empty(nb, dtype=np.float64)
+    c = 0.0
+    ends = local_y[:, -1]
+    for b in range(nb):
+        carries[b] = c
+        end_v = float(ends[b])
+        c_next = c * a_blk
+        c = end_v if end_v > c_next else c_next
+    # Merge carries into all blocks in one vectorized pass: carry_in * a^(k+1) = (carry_in * a) * p[k]
+    y_blk = np.maximum(local_y, (carries * a)[:, None] * p[None, :])
+    return (1.0 - y_blk.reshape(-1)[:n]).astype(np.float32)
 
 
 def master_passage(
@@ -115,55 +197,65 @@ def master_passage(
     half = taps // 2
     padded = np.pad(y, (half - 1, half), mode="constant")
     any_over = False
-    # Vectorized 4x FIR evaluation only at hot indices
-    offsets = hot[:, None] + np.arange(taps, dtype=np.int64)[None, :]
-    windows = padded[offsets]  # [H, 48]
-    interp = np.abs(windows @ _TRUE_PEAK_FIR.T)  # [H, 3]
-    peaks = np.maximum(abs_y[hot], interp.max(axis=1))
-    over_mask = peaks > ceil_lin
-    if not np.any(over_mask):
-        return y
 
-    over_idx = hot[over_mask]
-    ratios = (ceil_lin / peaks[over_mask]).astype(np.float32)
-    np.minimum.at(req, over_idx, ratios)
-    nxt = over_idx[over_idx + 1 < n] + 1
-    if nxt.size:
-        np.minimum.at(req, nxt, ratios[over_idx + 1 < n])
-    any_over = True
+    used_dense_fir = False
+    if hot.size > n // 16:
+        try:
+            from scipy.signal import oaconvolve
+
+            peaks_all = abs_y.copy()
+            for p in range(_TRUE_PEAK_FIR.shape[0]):
+                c = oaconvolve(padded, _TRUE_PEAK_FIR[p, ::-1], mode="valid")
+                np.maximum(peaks_all, np.abs(c), out=peaks_all)
+            over_idx = np.flatnonzero(peaks_all > ceil_lin)
+            used_dense_fir = True
+            if over_idx.size:
+                any_over = True
+                ratios = (ceil_lin / peaks_all[over_idx]).astype(np.float32)
+                np.minimum.at(req, over_idx, ratios)
+                nxt_mask = over_idx + 1 < n
+                if np.any(nxt_mask):
+                    np.minimum.at(req, over_idx[nxt_mask] + 1, ratios[nxt_mask])
+        except Exception:
+            used_dense_fir = False
+
+    if not used_dense_fir:
+        tap_offsets = np.arange(taps, dtype=np.int64)[None, :]
+        fir_t = _TRUE_PEAK_FIR.T
+        # Chunked sparse 4x FIR evaluation at hot indices (bounds peak temporary memory)
+        chunk_sz = 32768
+        for start in range(0, hot.size, chunk_sz):
+            hc = hot[start : start + chunk_sz]
+            windows = padded[hc[:, None] + tap_offsets]  # [<=32768, 48]
+            interp = np.abs(windows @ fir_t)  # [<=32768, 3]
+            peaks = np.maximum(abs_y[hc], interp.max(axis=1))
+            over_mask = peaks > ceil_lin
+            if not np.any(over_mask):
+                continue
+            any_over = True
+            over_idx = hc[over_mask]
+            ratios = (ceil_lin / peaks[over_mask]).astype(np.float32)
+            np.minimum.at(req, over_idx, ratios)
+            nxt_mask = over_idx + 1 < n
+            if np.any(nxt_mask):
+                np.minimum.at(req, over_idx[nxt_mask] + 1, ratios[nxt_mask])
+
     if not any_over:
         return y
 
-    # 5 ms sliding minimum lookahead
+    # 5 ms sliding minimum lookahead (vectorized Van Herk / Gil-Werman)
     la = max(1, sr * 5 // 1000)
-    g1 = np.empty(n, dtype=np.float32)
-    dq: deque[int] = deque()
-    hi = 0
-    for i in range(n):
-        want = min(n - 1, i + la)
-        while hi <= want:
-            v = req[hi]
-            while dq and req[dq[-1]] >= v:
-                dq.pop()
-            dq.append(hi)
-            hi += 1
-        while dq[0] < i:
-            dq.popleft()
-        g1[i] = req[dq[0]]
+    g1 = _sliding_min_forward(req, la)
 
-    # 50 ms release
+    # 50 ms release (vectorized exact block-parallel max-plus scan)
     rel = 1.0 - math.exp(-1.0 / (0.050 * sr))
-    r = 1.0
-    for i in range(n):
-        r = min(float(g1[i]), r + (1.0 - r) * rel)
-        g1[i] = r
+    g1 = _release_envelope(g1, rel)
 
     # 5 ms box average
     csum = np.empty(n + la, dtype=np.float64)
     csum[:la] = np.arange(1, la + 1, dtype=np.float64) * float(g1[0])
     csum[la:] = csum[la - 1] + np.cumsum(g1.astype(np.float64))
     box = (csum[la:] - csum[:-la]) / float(la)
-    # Fix index 0 to match exact C++ loop (window [-la+1 .. 0] all equal g1[0])
     gain = np.minimum(1.0, box).astype(np.float32)
     return y * gain
 
@@ -204,7 +296,7 @@ def write_pcm16_wav_atomic(path: str | Path, pcm16: np.ndarray, sr: int = SAMPLE
     )
     wav = header + raw
     sha = hashlib.sha256(wav).hexdigest()
-    tmp = path.with_name(path.name + ".part")
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.part")
     with open(tmp, "wb") as f:
         f.write(wav)
     os.replace(tmp, path)
@@ -216,7 +308,7 @@ def write_wav_atomic(path: str | Path, pcm: np.ndarray, sr: int = SAMPLE_RATE) -
     path = Path(path)
     wav = wav_pcm16_bytes(pcm, sr)
     sha = hashlib.sha256(wav).hexdigest()
-    tmp = path.with_name(path.name + ".part")
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.part")
     with open(tmp, "wb") as f:
         f.write(wav)
     os.replace(tmp, path)

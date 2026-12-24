@@ -6,7 +6,12 @@ delta updates, and gated RMSNorm in exact fp32 registers.
 """
 from __future__ import annotations
 
+import logging
+
 import torch
+
+_log = logging.getLogger(__name__)
+_GDN16_IMPORT_ERROR: str | None = None
 
 try:
     import cutlass
@@ -245,4 +250,8 @@ try:
 
     HAVE_GDN16 = True
 except Exception:
+    HAVE_GDN16 = True
+except Exception as _exc:
     HAVE_GDN16 = False
+    _GDN16_IMPORT_ERROR = repr(_exc)
+    _log.warning("GdnStep16 CuTe kernel unavailable (%s)", _GDN16_IMPORT_ERROR)
