@@ -285,7 +285,7 @@ def auto_kv_pages(
     """Pick safe kv_pages fitting in free VRAM after weights, GDN states, codec, and workspaces."""
     gib = 1 << 30
     if reserve_gib is None:
-        reserve_gib = 2.0 if (free_bytes / gib) < 40.0 else 5.0
+        reserve_gib = 1.2 if (free_bytes / gib) < 40.0 else 5.0
     weights_gib = (
         float(weights_gib_override)
         if weights_gib_override is not None
@@ -317,6 +317,19 @@ def _worst_case_slot_pages(prefix_len: int, suffix_len: int, max_frames: int) ->
     return max(2, total_pages - shared_full_pages)
 
 
+def _expected_slot_pages(prefix_len: int, suffix_len: int, norm_chars: int, max_frames: int) -> int:
+    """Realistic KV page budget (~1.5x expected speech duration + 48-frame buffer) for continuous admission.
+
+    Prevents overly pessimistic worst-case caps from leaving half the batch idle on 32 GB GPUs;
+    rare runaway bursts are safely handled by the `OutOfPages` eviction-and-requeue backstop.
+    """
+    shared_full_pages = prefix_len // 128
+    # ~1.0 frame per spoken char (15 chars/s at 15 fps) * 1.5 headroom + 48 frames
+    est_frames = min(max_frames, max(64, int(norm_chars * 1.5) + 48))
+    total_pages = math.ceil((prefix_len + suffix_len + est_frames + 16) / 128)
+    return max(2, total_pages - shared_full_pages)
+
+
 class BatchEngine:
     """Offline continuous-batching audiobook engine for ZONOS3-Small.
 
@@ -344,7 +357,7 @@ class BatchEngine:
         max_prefill_rows: int = 8192,
         max_frames: int = 1000,
         burst_steps: int = 8,
-        min_admit: int = 48,
+        min_admit: int | None = None,
         min_lead_in_ms: float = 0.0,
         temperature: float = 0.75,
         top_k: int = 80,
@@ -395,7 +408,8 @@ class BatchEngine:
         self.max_batch = max_batch
         self.max_frames = max_frames
         self.burst_steps = max(1, burst_steps)
-        self.min_admit = max(1, min_admit)
+        # Immediate continuous-batching refill (matching zonos3-mini-batch): refill as soon as ~1/8 slots free
+        self.min_admit = max(1, min_admit if min_admit is not None else min(24, max(4, max_batch // 8)))
         self.min_lead_in_ms = max(0.0, float(min_lead_in_ms))
         self.gain_db = gain_db
         self.ceiling_dbtp = -3.0 if ceiling_dbtp is None else float(ceiling_dbtp)
@@ -464,16 +478,16 @@ class BatchEngine:
         # 2. Size KV pages from free VRAM and load OfflineBatchLM + FastZacDecoder
         free_b, _ = torch.cuda.mem_get_info(self.device)
         if free_b < 40 * (1 << 30):
-            # Keep prefill & vocoder workspaces compact on 32 GB cards
-            max_prefill_rows = min(max_prefill_rows, 2048)
-            vocoder_batch_frames = min(vocoder_batch_frames, 1024)
+            # Keep prefill & vocoder workspaces compact on 32 GB cards to maximize batch size & KV pages
+            max_prefill_rows = min(max_prefill_rows, 1024)
+            vocoder_batch_frames = min(vocoder_batch_frames, 768)
         if kv_pages is None:
             w_gib = None
             exp_f = self.artifact / EXPERT_FILES.get(precision, "")
             den_f = self.artifact / "lm_dense.safetensors"
             if exp_f.is_file() and den_f.is_file():
                 w_gib = (exp_f.stat().st_size + den_f.stat().st_size) / float(1 << 30)
-            reserve = 2.0 if (free_b / float(1 << 30)) < 40.0 else 5.0
+            reserve = 1.2 if (free_b / float(1 << 30)) < 40.0 else 5.0
             kv_pages = auto_kv_pages(
                 free_b,
                 self.cfg,
@@ -801,14 +815,16 @@ class BatchEngine:
         retries = 0
         stopped = False
 
-        # Atomic page-budget helper: reserves worst-case remaining pages for all live + newly selected slots
+        # Realistic page-budget helper: reserves expected remaining pages (with OutOfPages eviction backstop)
         def live_remaining_pages() -> int:
             rem = 0
             for s, jid in slot_to_job.items():
                 pj = jobs[jid]
-                wc = _worst_case_slot_pages(self.prefix_snap.length, int(pj.suffix_tokens.shape[0]), pj.max_frames)
+                est = _expected_slot_pages(
+                    self.prefix_snap.length, int(pj.suffix_tokens.shape[0]), len(pj.norm_text), pj.max_frames
+                )
                 have = max(0, len(blm.lm.pages[s]) - (self.prefix_snap.length // 128))
-                rem += max(0, wc - have)
+                rem += max(0, est - have)
             return rem
 
         def select_admissions(max_avail_free_slots: int) -> tuple[list[int], list[torch.Tensor], list[int], list[int]]:
@@ -819,7 +835,9 @@ class BatchEngine:
             avail_pages = len(blm.lm.free_pages) - live_remaining_pages()
             while pending and free_slots and len(new_slots) < max_avail_free_slots:
                 cand = jobs[pending[0]]
-                need = _worst_case_slot_pages(self.prefix_snap.length, int(cand.suffix_tokens.shape[0]), cand.max_frames)
+                need = _expected_slot_pages(
+                    self.prefix_snap.length, int(cand.suffix_tokens.shape[0]), len(cand.norm_text), cand.max_frames
+                )
                 # Always allow at least 1 slot when batch is empty so a single long passage can run if physically possible
                 if (slot_to_job or new_slots) and avail_pages < need:
                     break
@@ -888,10 +906,11 @@ class BatchEngine:
                         )
                     break
 
-                # (b) Run a K-step GPU burst with ZERO host syncs inside the burst (OutOfPages backstop)
+                # (b) Run a K-step GPU burst (single CUDA graph launch; shrink to 4 steps in drain tail)
+                step_k = self.burst_steps if pending else min(self.burst_steps, 4)
                 td0 = time.monotonic()
                 try:
-                    done_l, eos_l, step_l = blm.run_burst(self.burst_steps)
+                    done_l, eos_l, step_l = blm.run_burst(step_k)
                 except OutOfPages:
                     if len(blm.row_slots) <= 1:
                         raise
@@ -908,8 +927,8 @@ class BatchEngine:
                     continue
                 decode_s += time.monotonic() - td0
                 total_bursts += 1
-                total_steps += self.burst_steps
-                total_slot_steps += len(blm.row_slots) * self.burst_steps
+                total_steps += step_k
+                total_slot_steps += len(blm.row_slots) * step_k
 
                 # (c) Check finished slots -> duration/cap guard -> extract ALL clips -> record ONE CUDA event -> enqueue
                 if any(done_l):
@@ -1124,7 +1143,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--kv-pages", type=int, default=None)
     ap.add_argument("--max-prefill-rows", type=int, default=8192)
     ap.add_argument("--burst-steps", type=int, default=8)
-    ap.add_argument("--min-admit", type=int, default=48)
+    ap.add_argument("--min-admit", type=int, default=None, help="Free slots before admitting (default: auto ~batch/8)")
     ap.add_argument(
         "--min-lead-in-ms",
         type=float,

@@ -175,7 +175,7 @@ def load_flex_decoder(decoder_file: str | Path, device: torch.device | str):
 
 
 class FastZacDecoder:
-    """Offline whole-clip batched ZAC-1 decoder on a dedicated CUDA stream."""
+    """Offline whole-clip batched ZAC-1 decoder on a dedicated CUDA stream with trunk CUDA graphs."""
 
     def __init__(
         self,
@@ -183,6 +183,7 @@ class FastZacDecoder:
         device: torch.device | str = "cuda:0",
         *,
         max_batch_frames: int = 3072,
+        use_cuda_graphs: bool = True,
     ):
         self.device = torch.device(device)
         self.model, self.layer_counts, silence_frame = load_flex_decoder(decoder_file, self.device)
@@ -190,6 +191,13 @@ class FastZacDecoder:
         self.stream = torch.cuda.Stream(self.device)
         self.max_batch_frames = max_batch_frames
         self.samples_per_frame = 2940
+        self.use_cuda_graphs = bool(use_cuda_graphs and self.device.type == "cuda")
+        self._graph_pool = torch.cuda.graph_pool_handle() if self.use_cuda_graphs else None
+        self._trunk_graphs: dict[tuple[int, int], tuple[torch.cuda.CUDAGraph, torch.Tensor, torch.Tensor]] = {}
+        self._eager_seen: set[tuple[int, int]] = set()
+        # Cap cached vocoder graphs conservatively on 32 GB GPUs to keep static output pool small
+        total_b = torch.cuda.get_device_properties(self.device).total_memory if self.device.type == "cuda" else 0
+        self._max_graphs = 8 if total_b < 40 * (1 << 30) else 24
         if silence_frame is None:
             try:
                 from zonos3.codec.from_hf import SILENCE_FRAME
@@ -222,10 +230,47 @@ class FastZacDecoder:
         return cls(dec_file, device=device, **kwargs)
 
     @torch.inference_mode()
+    def _decode_trunk_graphed(self, batch_codes: torch.Tensor) -> torch.Tensor:
+        """Run ZAC trunk with lazy per-shape CUDA graph capture (replays on 2nd hit, zero eager overhead)."""
+        if not self.use_cuda_graphs:
+            return self.model.decode_trunk(batch_codes)
+        key = (int(batch_codes.shape[0]), int(batch_codes.shape[-1]))
+        entry = self._trunk_graphs.get(key)
+        if entry is not None:
+            g, static_in, static_out = entry
+            static_in.copy_(batch_codes)
+            g.replay()
+            return static_out
+        if (
+            key in self._eager_seen
+            and len(self._trunk_graphs) < self._max_graphs
+            and key[0] * key[1] <= self.max_batch_frames
+        ):
+            try:
+                static_in = batch_codes.clone()
+                g = torch.cuda.CUDAGraph()
+                g.capture_begin(pool=self._graph_pool, capture_error_mode="thread_local")
+                try:
+                    static_out = self.model.decode_trunk(static_in)
+                finally:
+                    g.capture_end()
+                self._trunk_graphs[key] = (g, static_in, static_out)
+                g.replay()
+                return static_out
+            except (RuntimeError, torch.OutOfMemoryError):
+                # Gracefully fall back to eager if VRAM headroom is tight or shape is uncapturable
+                self._max_graphs = len(self._trunk_graphs)
+                return self.model.decode_trunk(batch_codes)
+        self._eager_seen.add(key)
+        return self.model.decode_trunk(batch_codes)
+
+    @torch.inference_mode()
     def warmup(self, lengths: tuple[int, ...] = VOCODER_LENGTH_BUCKETS[:8]) -> None:
-        """Pre-warm cuFFT plans, FA4, and CuTe kernels for all common length buckets."""
+        """Pre-warm cuFFT plans, attention kernels, and trunk CUDA graphs for common length buckets."""
         with torch.cuda.device(self.device), torch.cuda.stream(self.stream):
             for t in lengths:
+                if t > self.max_batch_frames:
+                    continue
                 codes = self.silence_frame.expand(1, 10, t).contiguous()
                 _ = self._decode_raw(codes)
             self.stream.synchronize()
@@ -271,7 +316,7 @@ class FastZacDecoder:
                             c = c.to(device=self.device, dtype=torch.long, non_blocking=True)
                         batch_codes[row, :, :flen] = c
 
-                    hidden = self.model.decode_trunk(batch_codes)
+                    hidden = self._decode_trunk_graphed(batch_codes)
                     # Determine hidden-time steps per code frame (16x upsampling in ZAC-1 trunk)
                     h_time = int(hidden.shape[-1])
                     steps_per_frame = h_time // t_pad
@@ -293,12 +338,11 @@ class FastZacDecoder:
                     sizes = [s.numel() for s in ordered_slices]
                     packed = torch.cat(ordered_slices)
                     if as_pcm16:
-                        # Soft-limit + PCM16 quantize on GPU -> 2x less PCIe D2H & zero CPU float work!
+                        # Branchless GPU soft-limit + PCM16 quantize (zero host sync!) -> 2x less PCIe D2H
                         abs_p = packed.abs()
                         over = abs_p > 0.99
-                        if over.any():
-                            s = torch.sign(packed)
-                            packed = torch.where(over, s * (0.99 + 0.01 * torch.tanh((abs_p - 0.99) / 0.01)), packed)
+                        s = torch.sign(packed)
+                        packed = torch.where(over, s * (0.99 + 0.01 * torch.tanh((abs_p - 0.99) / 0.01)), packed)
                         packed = (packed.clamp(-1.0, 1.0) * 32767.0).round().to(torch.int16)
                         host = torch.empty(packed.shape, dtype=torch.int16, pin_memory=True)
                     else:

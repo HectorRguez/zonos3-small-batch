@@ -236,7 +236,9 @@ def test_audit_guards_and_compat(monkeypatch):
 def test_helpers():
     assert default_bucket_ladder(128)[-1] == 128
     assert 32 in default_bucket_ladder(128)
-    assert default_bucket_ladder(640) == (32, 128, 256, 384, 512, 640)
+    assert 64 in default_bucket_ladder(128)
+    ladder640 = default_bucket_ladder(640)
+    assert ladder640[-1] == 640 and 32 in ladder640 and 256 in ladder640 and 512 in ladder640
     assert id_seed("a") != id_seed("b")
 
 

@@ -26,8 +26,8 @@ AUDIO = "audio"
 
 
 def default_bucket_ladder(max_batch: int) -> tuple[int, ...]:
-    """Compact 5-6 bucket ladder up to `max_batch` (capturing all smaller buckets takes ~0.17s total)."""
-    base = (32, 128, 256, 384, 512, 640, 768)
+    """Fine CUDA-graph bucket ladder up to `max_batch` (shared pool; minimal padded rows in drain)."""
+    base = (8, 16, 24, 32, 48, 64, 80, 96, 128, 192, 256, 384, 512, 640, 768)
     ladder = [b for b in base if b < max_batch]
     ladder.append(max_batch)
     return tuple(ladder)
@@ -145,8 +145,9 @@ class OfflineBatchLM:
         self._pages_host = torch.full((B, self.max_pages), self.scratch_page, dtype=torch.int32, pin_memory=True)
         self._slots_host = torch.full((B,), self.scratch_slot, dtype=torch.int32, pin_memory=True)
 
-        # Captured full-step CUDA graphs keyed by bucket B
+        # Captured full-step and multi-step burst CUDA graphs keyed by bucket B / (B, K)
         self.step_graphs: dict[int, torch.cuda.CUDAGraph] = {}
+        self.burst_graphs: dict[tuple[int, int], torch.cuda.CUDAGraph] = {}
         self.graph_pool = None
         self.prefix: GpuPrefixSnapshot | None = None
 
@@ -315,26 +316,30 @@ class OfflineBatchLM:
         from zonos3.kernels.nvfp4_moe_prefill import nvfp4_moe_grouped_prefill
         from zonos3.kernels import router as router_mod
         from zonos3.nvfp4 import GROUPED_PREFILL_MIN_TOKENS
-        from .sm120_ops import sm120_nvfp4_moe_forward
+        from .sm120_ops import sm120_nvfp4_moe_forward, sm120_route_and_remap
 
         mode = self.moe_mode
 
         def patched_nvfp4_expert_ffn(raw, rstd, bias, prepared, ws, out, *, latent_up=None, residual=None):
             n = raw.shape[0]
             w, ids = ws.w[:n], ws.ids[:n]
-            router_mod.route(raw, rstd, bias, w, ids)
             remap = prepared.get("expert_remap")
+            latent = ws.x_routed.shape[1]
+            if prepared.get("sm120"):
+                # 1-kernel fused route + remap, and zero-copy strided slice of raw[:, :latent]!
+                sm120_route_and_remap(raw, rstd, bias, remap, w, ids)
+                sm120_nvfp4_moe_forward(
+                    raw[:, :latent], ids, w, prepared, latent_up_weight=latent_up, residual=residual, out=out
+                )
+                return out
+            router_mod.route(raw, rstd, bias, w, ids)
             if remap is not None:
                 mapped = remap[ids.to(torch.long)]
                 valid = mapped >= 0
                 ids.copy_(mapped.clamp_min(0))
                 w.mul_(valid.to(w.dtype))
-            latent = ws.x_routed.shape[1]
             x = ws.x_routed[:n]
             x.copy_(raw[:, :latent])
-            if prepared.get("sm120"):
-                sm120_nvfp4_moe_forward(x, ids, w, prepared, latent_up_weight=latent_up, residual=residual, out=out)
-                return out
             if mode == "grouped" and latent_up is None:
                 nvfp4_moe_grouped_prefill(x, ids, w, prepared, out=out)
             elif mode == "chunked" and latent_up is None:
@@ -480,6 +485,54 @@ class OfflineBatchLM:
             self.dec_eos_end[:b],
         ) = saved
         torch.cuda.synchronize(self.device)
+
+    @torch.inference_mode()
+    def _capture_burst(self, b: int, k_steps: int) -> torch.cuda.CUDAGraph:
+        """Capture `k_steps` consecutive decode steps + status packing as ONE single CUDA graph."""
+        key = (b, k_steps)
+        if key in self.burst_graphs:
+            return self.burst_graphs[key]
+        if b not in self.step_graphs:
+            self._capture_bucket(b, warm_iters=1)
+        saved = (
+            self.dec_tokens[:b].clone(),
+            self.dec_pos[:b].clone(),
+            self.dec_slots[:b].clone(),
+            self.dec_seqused[:b].clone(),
+            self.dec_pages[:b].clone(),
+            self.dec_active[:b].clone(),
+            self.dec_done[:b].clone(),
+            self.dec_gen_step[:b].clone(),
+            self.dec_eos_end[:b].clone(),
+        )
+        self._set_dry_decode_inputs(b)
+        torch.cuda.synchronize(self.device)
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.stream(self._cap_stream):
+            g.capture_begin(pool=self.graph_pool, capture_error_mode="thread_local")
+            try:
+                for _ in range(k_steps):
+                    self._step_body(b)
+                self._status_dev[0, :b] = self.dec_done[:b].to(torch.int32)
+                self._status_dev[1, :b] = self.dec_eos_end[:b]
+                self._status_dev[2, :b] = self.dec_gen_step[:b]
+            finally:
+                g.capture_end()
+        torch.cuda.synchronize(self.device)
+        self.burst_graphs[key] = g
+        (
+            self.dec_tokens[:b],
+            self.dec_pos[:b],
+            self.dec_slots[:b],
+            self.dec_seqused[:b],
+            self.dec_pages[:b],
+            self.dec_active[:b],
+            self.dec_done[:b],
+            self.dec_gen_step[:b],
+            self.dec_eos_end[:b],
+        ) = saved
+        torch.cuda.synchronize(self.device)
+        return g
 
     @torch.inference_mode()
     def warmup_and_capture(self, *, lazy_drain: bool = False, warm_prefill: bool = False) -> None:
@@ -722,16 +775,55 @@ class OfflineBatchLM:
     ) -> int:
         """Compact surviving live rows and append newly admitted rows entirely on GPU.
 
+        When `new_slots` exactly replaces finished holes inside the same bucket, writes
+        new slots in-place with ZERO clones/shifts of surviving rows!
         Returns the selected bucket size `B`.
         """
         n_surv = len(surviving_slots)
         n_new = len(new_slots)
         live = n_surv + n_new
         b = self.pick_bucket(live) if live > 0 else 0
+        if live == 0:
+            self.row_slots = []
+            self.cur_bucket = 0
+            return 0
+
+        # Fast path: in-place refill of finished holes in the same bucket (zero shifts of surviving rows!)
+        old_live = len(self.row_slots)
+        if (
+            n_new > 0
+            and n_surv > 0
+            and live == old_live
+            and b == self.cur_bucket
+            and surviving_old_rows != list(range(n_surv))
+        ):
+            surv_set = set(surviving_old_rows)
+            holes = [r for r in range(old_live) if r not in surv_set]
+            if len(holes) == n_new:
+                assert new_frame0 is not None
+                new_row_slots = list(self.row_slots)
+                for h_idx, s in zip(holes, new_slots):
+                    new_row_slots[h_idx] = s
+                self.row_slots = new_row_slots
+                h_t = torch.tensor(holes, dtype=torch.long, device=self.device)
+                self.dec_tokens[h_t, :N_CODEBOOKS] = new_frame0
+                self.dec_tokens[h_t, N_CODEBOOKS] = TEXT_PAD
+                pl = torch.tensor(new_prompt_lens, dtype=torch.int32, device=self.device)
+                self.dec_pos[h_t] = pl
+                self.dec_seqused[h_t] = pl + 1
+                self.dec_gen_step[h_t] = 1
+                self.dec_max_frames[h_t] = torch.tensor(new_max_frames, dtype=torch.int32, device=self.device)
+                self.dec_eos_end[h_t] = -1
+                self.dec_done[h_t] = 0
+                self.dec_active[h_t] = 1
+                self.dec_seed[h_t] = torch.tensor(new_seeds, dtype=torch.int32, device=self.device)
+                self._slots_host[:live] = torch.tensor(self.row_slots, dtype=torch.int32)
+                self.dec_slots[:live].copy_(self._slots_host[:live], non_blocking=True)
+                self._upload_pages_for_rows(b)
+                return b
+
         self.row_slots = list(surviving_slots) + list(new_slots)
         self.cur_bucket = b
-        if live == 0:
-            return 0
 
         # 1. Compact surviving rows on GPU (clone needed only when indices shift)
         if n_surv > 0 and surviving_old_rows != list(range(n_surv)):
@@ -823,7 +915,7 @@ class OfflineBatchLM:
 
     @torch.inference_mode()
     def run_burst(self, k_steps: int) -> tuple[list[int], list[int], list[int]]:
-        """Replay the current bucket's fused decode graph `k_steps` times with ONE status sync at the end.
+        """Replay a multi-step fused decode CUDA graph (`k_steps` steps + status pack in 1 launch!).
 
         Returns `(done_list, eos_end_list, gen_step_list)` for rows `0..live-1`.
         """
@@ -834,14 +926,20 @@ class OfflineBatchLM:
             self._capture_bucket(b, warm_iters=1)
 
         self.reserve_for_burst(k_steps)
-        g = self.step_graphs[b]
-        for _ in range(k_steps):
-            g.replay()
+        # Use single-launch multi-step burst CUDA graph for the primary steady-state bucket
+        if b == self.max_bucket and k_steps > 1:
+            bg = self.burst_graphs.get((b, k_steps))
+            if bg is None:
+                bg = self._capture_burst(b, k_steps)
+            bg.replay()
+        else:
+            g = self.step_graphs[b]
+            for _ in range(k_steps):
+                g.replay()
+            self._status_dev[0, :live] = self.dec_done[:live].to(torch.int32)
+            self._status_dev[1, :live] = self.dec_eos_end[:live]
+            self._status_dev[2, :live] = self.dec_gen_step[:live]
 
-        # Pack tiny [3, live] status on GPU and copy once to pinned host
-        self._status_dev[0, :live] = self.dec_done[:live].to(torch.int32)
-        self._status_dev[1, :live] = self.dec_eos_end[:live]
-        self._status_dev[2, :live] = self.dec_gen_step[:live]
         self._status_host[:, :live].copy_(self._status_dev[:, :live], non_blocking=True)
         torch.cuda.current_stream(self.device).synchronize()
 
