@@ -10,31 +10,31 @@ The pruned NVFP4 checkpoint on Hugging Face drops the experts that only chat and
 
 **The Canterville Ghost** — Rupert (English UK)
 
-https://github.com/user-attachments/assets/364074ea-2372-429f-bf98-d07e19c497ad
+https://github.com/user-attachments/assets/b3c1a531-7018-4594-a0d8-5399e528c3fb
 
 **The Gift of the Magi** — Imogen (English UK)
 
-https://github.com/user-attachments/assets/a6fc1569-3cc4-43ba-8ce9-51413787b364
+https://github.com/user-attachments/assets/14804b30-9308-4fa5-8c76-05c22a9447ea
 
 **Cuentos de la selva** — Mateo (Spanish)
 
-https://github.com/user-attachments/assets/aa6e2cfb-b7a4-47e8-bd5c-bf9d28b96091
+https://github.com/user-attachments/assets/c3630df5-2016-4d56-bd85-3ad8ff0c7202
 
 **Leyendas** — Clara (Spanish)
 
-https://github.com/user-attachments/assets/af1ab26a-7869-4601-9383-ddfe5f4477a4
+https://github.com/user-attachments/assets/52a46d1d-6087-48df-b425-39f1598fc2b6
 
 ## Performance
 
 <p>
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/throughput-dark.svg?v=2" />
-    <source media="(prefers-color-scheme: light)" srcset="assets/throughput-light.svg?v=2" />
-    <img alt="Synthesis speed on the 1-hour excerpt as a multiple of real time. Pruned 42.5B weights: RTX 5090, 32 GB, 1-hour excerpt, batch 80: 169x; Half an RTX PRO 6000, 48 GB, 1-hour excerpt, batch 192: 139x. Full 61B weights, for reference: H100, 94 GB, 1-hour excerpt, batch 384: 301x; H100, Zyphra’s engine, 1-hour excerpt, 24 streams: 63x." src="assets/throughput-light.svg?v=2" width="100%" />
+    <source media="(prefers-color-scheme: dark)" srcset="assets/throughput-dark.svg?v=3" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/throughput-light.svg?v=3" />
+    <img alt="Synthesis speed on the 1-hour excerpt as a multiple of real time. Full 61B weights: H100, 94 GB, batch 384: 404x; Half an RTX PRO 6000, 48 GB, batch 80: 105x; RTX 5090, 32 GB: does not fit in 32 GB. Pruned 42.5B weights: H100, 94 GB, batch 384: 403x; Half an RTX PRO 6000, 48 GB, batch 192: 139x; RTX 5090, 32 GB, batch 80: 169x." src="assets/throughput-light.svg?v=3" width="100%" />
   </picture>
 </p>
 
-<sub>Multiples of real time on the same 1-hour *Moby-Dick* excerpt (361 passages), for synthesis only: loading the model is not included. Our runs use the smaller `keep2` vocoder. The RTX 5090 bar is the median of four runs (165× to 177×; a second voice reached 201× and 206×). The half RTX PRO 6000 is a 48 GB MIG slice (`2g.48gb`) on Cloud Run and is the mean of two runs (137.6× and 139.5×). The H100 runs are explained under [The full weights](#the-full-weights).</sub>
+<sub>Multiples of real time on the same 1-hour *Moby-Dick* excerpt (361 passages, `keep2` vocoder), for synthesis only: loading the model is not included. On the H100 NVL (94 GB), both checkpoints hit ~403–404× at batch 384 while the pruned weights use 10 GiB less VRAM (57.3 vs 67.4 GiB). On the 48 GB half RTX PRO 6000 (`2g.48gb` MIG slice on Cloud Run), pruning frees enough VRAM to raise the batch from 80 to 192, lifting throughput from 105× to 139× (+32%). On the 32 GB RTX 5090, the full 34.7 GiB weights do not fit, while the pruned weights run at 169× (median of four runs, 165× to 177×).</sub>
 
 Longer jobs run faster because the batch stays full for more of the run.
 
@@ -42,12 +42,11 @@ Longer jobs run faster because the batch stays full for more of the run.
 
 You need Linux, NVIDIA driver 570 or newer, about 35 GB of disk and one of these:
 
-| GPU | Option |
-|---|---|
-| RTX 5090, 32 GB | `--batch 80` |
-| Half an RTX PRO 6000, 48 GB | `--batch 192` |
-
-An H100 can also run [the full weights](#the-full-weights).
+| GPU | Pruned 42.5B | Full 61B |
+|---|---|---|
+| RTX 5090, 32 GB | `--batch 80` | — |
+| Half an RTX PRO 6000, 48 GB | `--batch 192` | `--batch 80` |
+| H100, 94 GB | `--batch 512` | `--batch 384` |
 
 Write one passage per line in `requests.jsonl`. The `id` names the output file and `seed` is optional:
 
@@ -112,32 +111,6 @@ engine.set_voice("other.wav", ref_text="The words spoken in other.wav.")  # no m
 
 Like the command, `BatchEngine` loads the full weights unless you pass `artifact`. Unlike it, it defaults to 128 slots, no disk caches and no sorting.
 
-## Options
-
-| Option | Default | |
-|---|---|---|
-| `--artifact` | `Zyphra/ZONOS3-Small` | Weights to load, as a Hugging Face repository or a local folder. |
-| `--voice`, `--ref-text` | none | Reference recording (`.wav`, `.flac`, `.mp3`) and its transcript. |
-| `--language` | none | Language code such as `en` or `es`. Without it, numbers and abbreviations are not written out. |
-| `--batch` | `384` | Passages spoken at once. Set it for your GPU, as in the [Quickstart](#quickstart). |
-| `--zac` | `full` | Vocoder. `keep2` is faster and scores slightly lower on quality. |
-| `--gain-db` | none | Fixed gain with a high-pass filter and a true-peak limiter. |
-| `--min-lead-in-ms` | `0` | Retries clips that start with less silence than this. Slower with voices that start early. |
-
-`--help` lists the rest, including sampling.
-
-A bigger batch is not always faster. On the 48 GB slice, a 2.4-hour job ran at 103× with batch 128, 112× with 192 and 105× with 256. The model on its own is still faster at 256 (232× against 217×), but the extra slots leave less memory for the KV cache, so fewer passages run at once.
-
-## Pauses
-
-`[pause:x]` asks for a pause of `x` seconds, from 0.35 up to about 5:
-
-```jsonl
-{"id": "ch01-0003", "input": "Call me Ishmael. [pause:1.5] Some years ago, never mind how long precisely."}
-```
-
-The model decides the exact length, so expect it to be approximate, and now and then well off. A passage with only pause tags is written as exactly that much silence. Pause tags and `[speaker:k]` tags cannot share a passage.
-
 ## How it works
 
 <p>
@@ -153,32 +126,6 @@ The model decides the exact length, so expect it to be approximate, and now and 
 - **No waiting on Python.** The model, sampler and bookkeeping run as one CUDA graph, eight steps at a time.
 - **Half the recurrent state.** Most layers keep a large per-passage state, stored in fp16 instead of fp32. That is faster and fits more passages.
 - **Whole-clip vocoder.** Audio is decoded once per finished passage, in batches, while the model keeps going.
-
-## The full weights
-
-Zyphra's original 61B checkpoint also runs here, on an H100 with about 80 GB of disk. Leave out `--artifact` and use `--batch 256` to `384` on 80 GB, or `512` on 94 GB. An H200 should work too, but we have not tested one.
-
-| Engine | Vocoder | Job | Speed on an H100 |
-|---|---|---|---|
-| [Zyphra's](https://github.com/Zyphra/ZONOS3-Small), 24 streams | full | 1 hour of audio | 63× |
-| This one | full | 1 hour of audio | 270× |
-| This one | `keep2` | 1 hour of audio | 301× |
-| This one | `keep2` | 8.7 hours of audio | 625× |
-
-<sub>Synthesis only. Zyphra's engine is built for low-latency streaming. These runs predate the current code.</sub>
-
-On one English book and narrator, word error rate and speaker similarity matched Zyphra's engine. `keep2` scored slightly lower on naturalness than the full vocoder (4.35 against 4.42 UTMOS, out of 5).
-
-## Limits
-
-- One GPU and one narrator per run.
-- A passage can be up to about 66 seconds of audio. Split longer text first.
-- Clips with an implausible length are retried twice. Check `plausible` in the output if you need to be sure.
-- `SIGTERM` finishes the passages already started, then exits. There is no resume: a new run regenerates every file.
-- The same seed does not reproduce the audio of Zyphra's engine.
-- Short jobs gain less: the model still has to load, and the batch is never full.
-
-For a cheaper GPU, [`zonos3-mini-batch`](https://github.com/HectorRguez/zonos3-mini-batch) runs the smaller ZONOS3-Mini on a 24 GB L4. It is a little less accurate.
 
 ## Development
 
