@@ -1,31 +1,40 @@
 # zonos3-small-batch
 
-A fast offline batch engine for [ZONOS3-Small-TTS-Pruned-42B-NVFP4](https://huggingface.co/HectorRguez/ZONOS3-Small-TTS-Pruned-42B-NVFP4), a speech-only cut of Zyphra's [ZONOS3-Small](https://huggingface.co/Zyphra/ZONOS3-Small) that fits a 32 GB GPU such as an RTX 5090. Give it a JSONL file of passages and a reference voice, and it writes one WAV per passage. It powers [audioepub.com](https://audioepub.com) and is built for audiobooks, courses, long articles and speech datasets, where total throughput matters and time to first audio does not.
+A fast offline batch engine for [ZONOS3-Small-TTS-Pruned-42B-NVFP4](https://huggingface.co/HectorRguez/ZONOS3-Small-TTS-Pruned-42B-NVFP4), a speech-only cut of Zyphra's [ZONOS3-Small](https://huggingface.co/Zyphra/ZONOS3-Small) that fits a 32 GB GPU such as an RTX 5090. Give it a JSONL file of passages and a reference voice, and it writes one WAV per passage. It is built for audiobooks, courses, long articles and speech datasets, where total throughput matters and time to first audio does not.
 
 The pruned NVFP4 checkpoint on Hugging Face drops the experts that only chat and transcription use, shrinking the model from 61B parameters to 42.5B and the weights from 34.7 to 24.8 GiB so it runs comfortably on 32 GB and 48 GB cards. The experts that stay are bit-for-bit Zyphra's. On 361 passages of *Moby-Dick* with the same seeds, word error rate was 4.90% against 5.05% for the full model, and UTMOS naturalness was 4.35 for both.
 
 ## Samples
 
-Excerpts from public-domain audiobooks rendered end-to-end with this engine and [ZONOS3-Small-TTS-Pruned-42B-NVFP4](https://huggingface.co/HectorRguez/ZONOS3-Small-TTS-Pruned-42B-NVFP4) (`keep2` vocoder) for [audioepub.com](https://audioepub.com):
+25-second excerpts from full public-domain audiobooks rendered with this engine and [ZONOS3-Small-TTS-Pruned-42B-NVFP4](https://huggingface.co/HectorRguez/ZONOS3-Small-TTS-Pruned-42B-NVFP4) (`keep2` vocoder):
 
-| Book | Voice | Language | 25 s excerpt | Full audiobook |
-|---|---|---|---|---|
-| *The Canterville Ghost* (Oscar Wilde) | Rupert | English (UK) | [MP3](assets/samples/canterville-ghost-rupert-en.mp3) | [Listen on audioepub.com](https://audioepub.com/audiobook/the-canterville-ghost) |
-| *The Gift of the Magi* (O. Henry) | Imogen | English (UK) | [MP3](assets/samples/gift-of-the-magi-imogen-en.mp3) | [Listen on audioepub.com](https://audioepub.com/audiobook/the-gift-of-the-magi) |
-| *Cuentos de la selva* (Horacio Quiroga) | Mateo | Spanish | [MP3](assets/samples/cuentos-de-la-selva-mateo-es.mp3) | [Listen on audioepub.com](https://audioepub.com/es/audiolibro/cuentos-de-la-selva) |
-| *Leyendas* (Gustavo Adolfo Bécquer) | Clara | Spanish | [MP3](assets/samples/leyendas-clara-es.mp3) | [Listen on audioepub.com](https://audioepub.com/es/audiolibro/leyendas-becquer) |
+**The Canterville Ghost** — Rupert (English UK)
+
+https://github.com/user-attachments/assets/364074ea-2372-429f-bf98-d07e19c497ad
+
+**The Gift of the Magi** — Imogen (English UK)
+
+https://github.com/user-attachments/assets/a6fc1569-3cc4-43ba-8ce9-51413787b364
+
+**Cuentos de la selva** — Mateo (Spanish)
+
+https://github.com/user-attachments/assets/aa6e2cfb-b7a4-47e8-bd5c-bf9d28b96091
+
+**Leyendas** — Clara (Spanish)
+
+https://github.com/user-attachments/assets/af1ab26a-7869-4601-9383-ddfe5f4477a4
 
 ## Performance
 
 <p>
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/throughput-dark.svg?v=1" />
-    <source media="(prefers-color-scheme: light)" srcset="assets/throughput-light.svg?v=1" />
-    <img alt="Synthesis speed as a multiple of real time. Pruned 42.5B weights: RTX 5090, 32 GB, 1-hour excerpt, batch 80: 169x; RTX 5090, 32 GB, 23-minute excerpt, batch 80: 112x; Half an RTX PRO 6000, 48 GB, 11.2-hour book, batch 192: 144x; Half an RTX PRO 6000, 48 GB, 2.4-hour job, batch 192: 112x; Half an RTX PRO 6000, 48 GB, 23-minute excerpt, batch 192: 60x. Full 61B weights, for reference: H100, 94 GB, 1-hour excerpt, batch 384: 301x; H100, Zyphra’s engine, 1-hour excerpt, 24 streams: 63x." src="assets/throughput-light.svg?v=1" width="100%" />
+    <source media="(prefers-color-scheme: dark)" srcset="assets/throughput-dark.svg?v=2" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/throughput-light.svg?v=2" />
+    <img alt="Synthesis speed on the 1-hour excerpt as a multiple of real time. Pruned 42.5B weights: RTX 5090, 32 GB, 1-hour excerpt, batch 80: 169x; Half an RTX PRO 6000, 48 GB, 1-hour excerpt, batch 192: 139x. Full 61B weights, for reference: H100, 94 GB, 1-hour excerpt, batch 384: 301x; H100, Zyphra’s engine, 1-hour excerpt, 24 streams: 63x." src="assets/throughput-light.svg?v=2" width="100%" />
   </picture>
 </p>
 
-<sub>Multiples of real time, for synthesis only: loading the model is not included. Our runs use the smaller `keep2` vocoder. The RTX PRO 6000 is a 48 GB MIG slice (`2g.48gb`) on Cloud Run. The first bar is the middle of four runs that ranged from 165× to 177×; a second voice reached 201× and 206×. The other bars are single runs. The H100 runs are explained under [The full weights](#the-full-weights).</sub>
+<sub>Multiples of real time on the same 1-hour *Moby-Dick* excerpt (361 passages), for synthesis only: loading the model is not included. Our runs use the smaller `keep2` vocoder. The RTX 5090 bar is the median of four runs (165× to 177×; a second voice reached 201× and 206×). The half RTX PRO 6000 is a 48 GB MIG slice (`2g.48gb`) on Cloud Run and is the mean of two runs (137.6× and 139.5×). The H100 runs are explained under [The full weights](#the-full-weights).</sub>
 
 Longer jobs run faster because the batch stays full for more of the run.
 

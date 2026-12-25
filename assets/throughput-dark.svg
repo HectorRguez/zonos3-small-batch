@@ -1,42 +1,30 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 896 382" width="896" height="382" role="img" aria-label="Synthesis speed as a multiple of real time. Pruned 42.5B weights: RTX 5090, 32 GB, 1-hour excerpt, batch 80: 169x; RTX 5090, 32 GB, 23-minute excerpt, batch 80: 112x; Half an RTX PRO 6000, 48 GB, 11.2-hour book, batch 192: 144x; Half an RTX PRO 6000, 48 GB, 2.4-hour job, batch 192: 112x; Half an RTX PRO 6000, 48 GB, 23-minute excerpt, batch 192: 60x. Full 61B weights, for reference: H100, 94 GB, 1-hour excerpt, batch 384: 301x; H100, Zyphra’s engine, 1-hour excerpt, 24 streams: 63x.">
-  <title>Synthesis speed as a multiple of real time. Pruned 42.5B weights: RTX 5090, 32 GB, 1-hour excerpt, batch 80: 169x; RTX 5090, 32 GB, 23-minute excerpt, batch 80: 112x; Half an RTX PRO 6000, 48 GB, 11.2-hour book, batch 192: 144x; Half an RTX PRO 6000, 48 GB, 2.4-hour job, batch 192: 112x; Half an RTX PRO 6000, 48 GB, 23-minute excerpt, batch 192: 60x. Full 61B weights, for reference: H100, 94 GB, 1-hour excerpt, batch 384: 301x; H100, Zyphra’s engine, 1-hour excerpt, 24 streams: 63x.</title>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 896 256" width="896" height="256" role="img" aria-label="Synthesis speed on the 1-hour excerpt as a multiple of real time. Pruned 42.5B weights: RTX 5090, 32 GB, 1-hour excerpt, batch 80: 169x; Half an RTX PRO 6000, 48 GB, 1-hour excerpt, batch 192: 139x. Full 61B weights, for reference: H100, 94 GB, 1-hour excerpt, batch 384: 301x; H100, Zyphra’s engine, 1-hour excerpt, 24 streams: 63x.">
+  <title>Synthesis speed on the 1-hour excerpt as a multiple of real time. Pruned 42.5B weights: RTX 5090, 32 GB, 1-hour excerpt, batch 80: 169x; Half an RTX PRO 6000, 48 GB, 1-hour excerpt, batch 192: 139x. Full 61B weights, for reference: H100, 94 GB, 1-hour excerpt, batch 384: 301x; H100, Zyphra’s engine, 1-hour excerpt, 24 streams: 63x.</title>
   <style>text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif; }</style>
-  <line x1="236.0" y1="26.0" x2="236.0" y2="358.0" stroke="#656c76" stroke-width="1" />
-  <text x="236.0" y="375.0" font-size="11.5" font-weight="500" fill="#9198a1" text-anchor="middle">0×</text>
-  <line x1="437.3" y1="26.0" x2="437.3" y2="358.0" stroke="#262c34" stroke-width="1" />
-  <text x="437.3" y="375.0" font-size="11.5" font-weight="500" fill="#9198a1" text-anchor="middle">100×</text>
-  <line x1="638.7" y1="26.0" x2="638.7" y2="358.0" stroke="#262c34" stroke-width="1" />
-  <text x="638.7" y="375.0" font-size="11.5" font-weight="500" fill="#9198a1" text-anchor="middle">200×</text>
-  <line x1="840.0" y1="26.0" x2="840.0" y2="358.0" stroke="#262c34" stroke-width="1" />
-  <text x="840.0" y="375.0" font-size="11.5" font-weight="500" fill="#9198a1" text-anchor="middle">300×</text>
+  <line x1="236.0" y1="26.0" x2="236.0" y2="232.0" stroke="#656c76" stroke-width="1" />
+  <text x="236.0" y="249.0" font-size="11.5" font-weight="500" fill="#9198a1" text-anchor="middle">0×</text>
+  <line x1="437.3" y1="26.0" x2="437.3" y2="232.0" stroke="#262c34" stroke-width="1" />
+  <text x="437.3" y="249.0" font-size="11.5" font-weight="500" fill="#9198a1" text-anchor="middle">100×</text>
+  <line x1="638.7" y1="26.0" x2="638.7" y2="232.0" stroke="#262c34" stroke-width="1" />
+  <text x="638.7" y="249.0" font-size="11.5" font-weight="500" fill="#9198a1" text-anchor="middle">200×</text>
+  <line x1="840.0" y1="26.0" x2="840.0" y2="232.0" stroke="#262c34" stroke-width="1" />
+  <text x="840.0" y="249.0" font-size="11.5" font-weight="500" fill="#9198a1" text-anchor="middle">300×</text>
   <text x="0.0" y="18.0" font-size="12.5" font-weight="800" fill="#9198a1">Pruned 42.5B weights</text>
   <text x="0.0" y="44.0" font-size="13.5" font-weight="700" fill="#e6edf3">RTX 5090, 32 GB</text>
   <text x="0.0" y="60.0" font-size="11.5" font-weight="500" fill="#9198a1">1-hour excerpt, batch 80</text>
   <path d="M236.0,37.0 H573.0 Q577.0,37.0 577.0,41.0 V53.0 Q577.0,57.0 573.0,57.0 H236.0 Z" fill="#2ea06d" />
   <text x="585.0" y="52.0" font-size="13.5" font-weight="700" fill="#e6edf3">169×</text>
-  <text x="0.0" y="86.0" font-size="13.5" font-weight="700" fill="#e6edf3">RTX 5090, 32 GB</text>
-  <text x="0.0" y="102.0" font-size="11.5" font-weight="500" fill="#9198a1">23-minute excerpt, batch 80</text>
-  <path d="M236.0,79.0 H456.8 Q460.8,79.0 460.8,83.0 V95.0 Q460.8,99.0 456.8,99.0 H236.0 Z" fill="#2ea06d" />
-  <text x="468.8" y="94.0" font-size="13.5" font-weight="700" fill="#e6edf3">112×</text>
-  <text x="0.0" y="128.0" font-size="13.5" font-weight="700" fill="#e6edf3">Half an RTX PRO 6000, 48 GB</text>
-  <text x="0.0" y="144.0" font-size="11.5" font-weight="500" fill="#9198a1">11.2-hour book, batch 192</text>
-  <path d="M236.0,121.0 H522.3 Q526.3,121.0 526.3,125.0 V137.0 Q526.3,141.0 522.3,141.0 H236.0 Z" fill="#2ea06d" />
-  <text x="534.3" y="136.0" font-size="13.5" font-weight="700" fill="#e6edf3">144×</text>
-  <text x="0.0" y="170.0" font-size="13.5" font-weight="700" fill="#e6edf3">Half an RTX PRO 6000, 48 GB</text>
-  <text x="0.0" y="186.0" font-size="11.5" font-weight="500" fill="#9198a1">2.4-hour job, batch 192</text>
-  <path d="M236.0,163.0 H456.5 Q460.5,163.0 460.5,167.0 V179.0 Q460.5,183.0 456.5,183.0 H236.0 Z" fill="#2ea06d" />
-  <text x="468.5" y="178.0" font-size="13.5" font-weight="700" fill="#e6edf3">112×</text>
-  <text x="0.0" y="212.0" font-size="13.5" font-weight="700" fill="#e6edf3">Half an RTX PRO 6000, 48 GB</text>
-  <text x="0.0" y="228.0" font-size="11.5" font-weight="500" fill="#9198a1">23-minute excerpt, batch 192</text>
-  <path d="M236.0,205.0 H352.7 Q356.7,205.0 356.7,209.0 V221.0 Q356.7,225.0 352.7,225.0 H236.0 Z" fill="#2ea06d" />
-  <text x="364.7" y="220.0" font-size="13.5" font-weight="700" fill="#e6edf3">60×</text>
-  <text x="0.0" y="262.0" font-size="12.5" font-weight="800" fill="#9198a1">Full 61B weights, for reference</text>
-  <text x="0.0" y="288.0" font-size="13.5" font-weight="700" fill="#e6edf3">H100, 94 GB</text>
-  <text x="0.0" y="304.0" font-size="11.5" font-weight="500" fill="#9198a1">1-hour excerpt, batch 384</text>
-  <path d="M236.0,281.0 H838.2 Q842.2,281.0 842.2,285.0 V297.0 Q842.2,301.0 838.2,301.0 H236.0 Z" fill="#656c76" />
-  <text x="850.2" y="296.0" font-size="13.5" font-weight="700" fill="#e6edf3">301×</text>
-  <text x="0.0" y="330.0" font-size="13.5" font-weight="700" fill="#e6edf3">H100, Zyphra’s engine</text>
-  <text x="0.0" y="346.0" font-size="11.5" font-weight="500" fill="#9198a1">1-hour excerpt, 24 streams</text>
-  <path d="M236.0,323.0 H358.6 Q362.6,323.0 362.6,327.0 V339.0 Q362.6,343.0 358.6,343.0 H236.0 Z" fill="#656c76" />
-  <text x="370.6" y="338.0" font-size="13.5" font-weight="700" fill="#e6edf3">63×</text>
+  <text x="0.0" y="86.0" font-size="13.5" font-weight="700" fill="#e6edf3">Half an RTX PRO 6000, 48 GB</text>
+  <text x="0.0" y="102.0" font-size="11.5" font-weight="500" fill="#9198a1">1-hour excerpt, batch 192</text>
+  <path d="M236.0,79.0 H511.9 Q515.9,79.0 515.9,83.0 V95.0 Q515.9,99.0 511.9,99.0 H236.0 Z" fill="#2ea06d" />
+  <text x="523.9" y="94.0" font-size="13.5" font-weight="700" fill="#e6edf3">139×</text>
+  <text x="0.0" y="136.0" font-size="12.5" font-weight="800" fill="#9198a1">Full 61B weights, for reference</text>
+  <text x="0.0" y="162.0" font-size="13.5" font-weight="700" fill="#e6edf3">H100, 94 GB</text>
+  <text x="0.0" y="178.0" font-size="11.5" font-weight="500" fill="#9198a1">1-hour excerpt, batch 384</text>
+  <path d="M236.0,155.0 H838.2 Q842.2,155.0 842.2,159.0 V171.0 Q842.2,175.0 838.2,175.0 H236.0 Z" fill="#656c76" />
+  <text x="850.2" y="170.0" font-size="13.5" font-weight="700" fill="#e6edf3">301×</text>
+  <text x="0.0" y="204.0" font-size="13.5" font-weight="700" fill="#e6edf3">H100, Zyphra’s engine</text>
+  <text x="0.0" y="220.0" font-size="11.5" font-weight="500" fill="#9198a1">1-hour excerpt, 24 streams</text>
+  <path d="M236.0,197.0 H358.6 Q362.6,197.0 362.6,201.0 V213.0 Q362.6,217.0 358.6,217.0 H236.0 Z" fill="#656c76" />
+  <text x="370.6" y="212.0" font-size="13.5" font-weight="700" fill="#e6edf3">63×</text>
 </svg>
