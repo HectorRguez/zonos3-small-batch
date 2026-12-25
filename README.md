@@ -38,28 +38,6 @@ https://github.com/user-attachments/assets/af1ab26a-7869-4601-9383-ddfe5f4477a4
 
 Longer jobs run faster because the batch stays full for more of the run.
 
-## Sixteen audiobooks
-
-On 25 December 2026 we rendered eight books, each with two narrators, on six Cloud Run workers with half an RTX PRO 6000 each. That is 69.6 hours of audio. Synthesis averaged 96× real time, and the whole job averaged 77×.
-
-<p>
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/books-dark.svg?v=1" />
-    <source media="(prefers-color-scheme: light)" srcset="assets/books-light.svg?v=1" />
-    <img alt="Speed of 16 audiobook renders on half an RTX PRO 6000, as a multiple of real time: synthesis alone, then the whole job. Witch Wood (11.3 hours, English): Rupert 144x and 103x, 4 retries per 100 passages, 83 s boot; Imogen 111x and 86x, 39 retries per 100 passages, 81 s boot. Dulce dueño (7.7 hours, Spanish): Mateo 94x and 71x, 52 retries per 100 passages, 82 s boot; Clara 100x and 73x, 42 retries per 100 passages, 80 s boot. Nazarín (6.8 hours, Spanish): Mateo 94x and 68x, 51 retries per 100 passages, 82 s boot; Clara 93x and 68x, 49 retries per 100 passages, 79 s boot. The Virgin and the Gipsy (3.4 hours, English): Rupert 106x and 103x, 4 retries per 100 passages; Imogen 90x and 89x, 47 retries per 100 passages. Cuentos de la selva (1.9 hours, Spanish): Mateo 71x and 70x, 57 retries per 100 passages; Clara 70x and 70x, 57 retries per 100 passages. The Gift of the Magi (1.3 hours, English): Rupert 97x and 92x, 3 retries per 100 passages; Imogen 58x and 56x, 53 retries per 100 passages. Leyendas (1.2 hours, Spanish): Mateo 53x and 52x, 45 retries per 100 passages; Clara 49x and 48x, 57 retries per 100 passages. The Canterville Ghost (1.2 hours, English): Rupert 86x and 76x, 5 retries per 100 passages; Imogen 52x and 51x, 38 retries per 100 passages." src="assets/books-light.svg?v=1" width="100%" />
-  </picture>
-</p>
-
-<sub>Batch 192, `keep2`, `--min-lead-in-ms 60`. The whole job runs from EPUB to finished M4B and includes the boot if there was one. A dash means the worker had already loaded the model for an earlier book. Hours are the mean of the two narrators.</sub>
-
-Three things move these numbers:
-
-- **Length.** *Witch Wood* kept 145 of the 192 slots busy on average with Rupert, and *The Canterville Ghost* only 39. A short book has too few passages to fill the batch.
-- **Retries.** `--min-lead-in-ms 60` generates a clip again, up to twice, if speech starts within the first 60 ms. Rupert needed 3 to 5 retries per 100 passages. The other three voices tend to start sooner and needed 38 to 57, and each one costs a full generation. On the same text, *Witch Wood* ran at 144× with Rupert and 111× with Imogen.
-- **Boot.** A cold worker takes about 80 seconds to load the weights from Cloud Storage and warm up. That cost the 11-hour *Witch Wood* with Rupert a fifth of its total time. A second book on the same worker skips it.
-
-The six workers ran for 57 minutes in total. At Cloud Run's $1.59 per hour that is $1.51, or about 2.2¢ per hour of audio.
-
 ## Quickstart
 
 You need Linux, NVIDIA driver 570 or newer, about 35 GB of disk and one of these:
