@@ -4,19 +4,19 @@ Supports both:
   - `full` / `full_mr`: 80-layer decoder (32+12+12+12+12) from `codec_decoder.safetensors`
   - `keep2` / `keep2_plain`: 10-layer pruned decoder (2+2+2+2+2) exported from `Zyphra/ZAC-1-hf` (`main`)
 
-Key optimizations:
-  - Coarse pre-warmed frame length ladder (64, 96, 128, 192, 256, 320, 384, 512, 768, 1024):
-    eliminates 2–4s of runtime cuFFT plan compilation!
-  - Pads codes with ZAC-1's true `silence_frame` (not code 0) and trims hidden states before
-    `synthesize()` when lengths differ, preventing padded tail leakage into abrupt endings.
-  - Optional GPU soft_limit + int16 quantization before D2H copy (halves PCIe D2H traffic & CPU work).
-  - 0 MiB of per-LM-slot KV rings; runs on a dedicated CUDA stream overlapped with LM decode.
+How it works:
+  - Clips are grouped by padded length (`VOCODER_LENGTH_BUCKETS`), which bounds the number of trunk graph shapes.
+  - The trunk is causal and its hidden states are trimmed to each clip's length before `synthesize()`, so padding
+    never reaches the audio.
+  - Optional GPU soft_limit + int16 quantization before the D2H copy (half the PCIe traffic, less CPU work).
+  - Runs on its own CUDA stream, overlapped with LM decode, without per-slot KV rings.
 """
 from __future__ import annotations
 
 import bisect
 import fcntl
 import json
+import logging
 import math
 import os
 import re
@@ -25,7 +25,9 @@ from pathlib import Path
 
 import torch
 
-# Pre-warmed coarse frame buckets -> zero runtime cuFFT plan creation!
+log = logging.getLogger(__name__)
+
+# Padded clip lengths in frames
 VOCODER_LENGTH_BUCKETS = (64, 96, 128, 192, 256, 320, 384, 512, 768, 1024)
 
 
@@ -49,10 +51,9 @@ def infer_stage_layer_counts(state_keys) -> tuple[int, ...]:
     return tuple(len(per_stage[i]) for i in range(max(per_stage) + 1))
 
 
-def default_codec_cache_dir() -> Path:
-    """Resolve codec cache inside ZONOS3_CACHE when set so Docker `/cache` mounts persist keep2."""
-    base = Path(os.environ.get("ZONOS3_CACHE") or (Path.home() / ".cache" / "zonos3")).expanduser()
-    return base / "codec"
+def cache_root() -> Path:
+    """Where every cache of this package goes: `$ZONOS3_CACHE`, else `~/.cache/zonos3`."""
+    return Path(os.environ.get("ZONOS3_CACHE") or (Path.home() / ".cache" / "zonos3")).expanduser()
 
 
 def ensure_keep2_decoder_file(cache_dir: str | Path, revision: str = "main") -> Path:
@@ -100,21 +101,17 @@ def ensure_keep2_decoder_file(cache_dir: str | Path, revision: str = "main") -> 
                 half_split = rope_half_split(ckpt, head_dim)
                 tensors = decoder_tensors(ckpt, head_dim, half_split) | {"to_external_kernel": to_external}
 
-            layer_counts = infer_stage_layer_counts(tensors.keys())
-            tmp = out_file.with_name(f"{out_file.name}.{os.getpid()}.part")
             safetensors.write(
-                tmp,
-                {k: v.contiguous() for k, v in sorted(tensors.items())},
+                out_file,
+                dict(sorted(tensors.items())),
                 metadata={
                     "codec": CODEC_NAME,
                     "headroom_db": repr(HEADROOM_DB),
                     "silence_frame": json.dumps(list(SILENCE_FRAME)),
                     "generator_sha256": GENERATOR_SHA256,
                     "istft_head": f"{ZAC_REPO}@{revision}",
-                    "stage_layer_counts": json.dumps(list(layer_counts)),
                 },
             )
-            os.replace(tmp, out_file)
             return out_file
         finally:
             fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
@@ -123,16 +120,8 @@ def ensure_keep2_decoder_file(cache_dir: str | Path, revision: str = "main") -> 
 def load_flex_decoder(decoder_file: str | Path, device: torch.device | str):
     """Load `Zonos3CodecDecoder` with dynamic stage layer counts (supports both full_mr and keep2_plain)."""
     from zonos3 import safetensors
-    from zonos3.codec.codec import (
-        CONVNEXT_HIDDEN_DIMENSION,
-        DECODER_TRANSFORMER_STAGES,
-        EXTERNAL_RESAMPLE_RATIO,
-        TO_EXTERNAL_KERNEL_TAPS,
-        SemanticResidualQuantizer,
-        Zonos3CodecDecoder,
-    )
+    from zonos3.codec.codec import DECODER_TRANSFORMER_STAGES, Zonos3CodecDecoder
     from zonos3.codec.codec_transformer import ProjectedTransformer
-    from zonos3.codec.istft_head import IstftHead
     from zonos3.codec.kernels.codec_kernels import is_kernel_device
 
     device = torch.device(device)
@@ -141,37 +130,20 @@ def load_flex_decoder(decoder_file: str | Path, device: torch.device | str):
         layer_counts = infer_stage_layer_counts(keys)
         state = {name: f.read(name).to(device) for name in keys}
         headroom_db = float(f.metadata.get("headroom_db", "3.0"))
-        sf_raw = f.metadata.get("silence_frame")
-        silence_frame = tuple(int(x) for x in json.loads(sf_raw)) if sf_raw else None
 
     specs = tuple(
         replace(spec, layer_count=lc)
         for spec, lc in zip(DECODER_TRANSFORMER_STAGES, layer_counts, strict=True)
     )
     with torch.device("meta"):
-        dec = Zonos3CodecDecoder.__new__(Zonos3CodecDecoder)
-        torch.nn.Module.__init__(dec)
-        dec.quantizer = SemanticResidualQuantizer()
+        dec = Zonos3CodecDecoder()
         dec.transformer_stages = torch.nn.ModuleList(ProjectedTransformer(s) for s in specs)
-        dec.head = IstftHead(CONVNEXT_HIDDEN_DIMENSION)
-        dec.register_buffer(
-            "to_external_kernel",
-            torch.empty(EXTERNAL_RESAMPLE_RATIO, 1, TO_EXTERNAL_KERNEL_TAPS),
-            persistent=True,
-        )
-        dec.decode_graphs = {}
-        dec.eager_shapes = set()
-        dec.graph_pool = None
-        dec.graph_stream = None
-        dec.uses_fused_trunk = False
-        dec.headroom_db = headroom_db
 
     dec.load_state_dict(state, strict=True, assign=True)
     dec = dec.eval()
     dec.headroom_db = headroom_db
-    if dec.to_external_kernel.is_cuda:
-        dec.uses_fused_trunk = is_kernel_device(dec.to_external_kernel)
-    return dec, layer_counts, silence_frame
+    dec.uses_fused_trunk = is_kernel_device(dec.to_external_kernel)
+    return dec, layer_counts
 
 
 class FastZacDecoder:
@@ -183,29 +155,18 @@ class FastZacDecoder:
         device: torch.device | str = "cuda:0",
         *,
         max_batch_frames: int = 3072,
-        use_cuda_graphs: bool = True,
     ):
         self.device = torch.device(device)
-        self.model, self.layer_counts, silence_frame = load_flex_decoder(decoder_file, self.device)
+        self.model, self.layer_counts = load_flex_decoder(decoder_file, self.device)
         self.headroom_gain = float(10.0 ** (-self.model.headroom_db / 20.0))
         self.stream = torch.cuda.Stream(self.device)
         self.max_batch_frames = max_batch_frames
-        self.samples_per_frame = 2940
-        self.use_cuda_graphs = bool(use_cuda_graphs and self.device.type == "cuda")
-        self._graph_pool = torch.cuda.graph_pool_handle() if self.use_cuda_graphs else None
+        self._graph_pool = torch.cuda.graph_pool_handle()
         self._trunk_graphs: dict[tuple[int, int], tuple[torch.cuda.CUDAGraph, torch.Tensor, torch.Tensor]] = {}
         self._eager_seen: set[tuple[int, int]] = set()
         # Cap cached vocoder graphs conservatively on 32 GB GPUs to keep static output pool small
-        total_b = torch.cuda.get_device_properties(self.device).total_memory if self.device.type == "cuda" else 0
+        total_b = torch.cuda.get_device_properties(self.device).total_memory
         self._max_graphs = 8 if total_b < 40 * (1 << 30) else 24
-        if silence_frame is None:
-            try:
-                from zonos3.codec.from_hf import SILENCE_FRAME
-
-                silence_frame = tuple(int(x) for x in SILENCE_FRAME)
-            except Exception:
-                silence_frame = (0,) * 10
-        self.silence_frame = torch.tensor(silence_frame, dtype=torch.long, device=self.device).view(1, 10, 1)
 
     @classmethod
     def from_variant(
@@ -220,8 +181,7 @@ class FastZacDecoder:
         if variant in ("full", "full_mr"):
             dec_file = artifact_dir / "codec_decoder.safetensors"
         elif variant in ("keep2", "keep2_plain"):
-            cdir = Path(cache_dir) if cache_dir else default_codec_cache_dir()
-            dec_file = ensure_keep2_decoder_file(cdir, revision="main")
+            dec_file = ensure_keep2_decoder_file(cache_dir or cache_root() / "codec", revision="main")
         else:
             p = Path(variant)
             if not p.is_file():
@@ -231,9 +191,7 @@ class FastZacDecoder:
 
     @torch.inference_mode()
     def _decode_trunk_graphed(self, batch_codes: torch.Tensor) -> torch.Tensor:
-        """Run ZAC trunk with lazy per-shape CUDA graph capture (replays on 2nd hit, zero eager overhead)."""
-        if not self.use_cuda_graphs:
-            return self.model.decode_trunk(batch_codes)
+        """Run the ZAC trunk: eagerly the first time a shape is seen, through a captured CUDA graph from the second."""
         key = (int(batch_codes.shape[0]), int(batch_codes.shape[-1]))
         entry = self._trunk_graphs.get(key)
         if entry is not None:
@@ -266,13 +224,12 @@ class FastZacDecoder:
 
     @torch.inference_mode()
     def warmup(self, lengths: tuple[int, ...] = VOCODER_LENGTH_BUCKETS[:8]) -> None:
-        """Pre-warm cuFFT plans, attention kernels, and trunk CUDA graphs for common length buckets."""
+        """Pre-warm cuFFT plans and attention kernels for the common length buckets."""
         with torch.cuda.device(self.device), torch.cuda.stream(self.stream):
             for t in lengths:
                 if t > self.max_batch_frames:
                     continue
-                codes = self.silence_frame.expand(1, 10, t).contiguous()
-                _ = self._decode_raw(codes)
+                self._decode_raw(torch.zeros((1, 10, t), dtype=torch.long, device=self.device))
             self.stream.synchronize()
 
     @torch.inference_mode()
@@ -284,71 +241,61 @@ class FastZacDecoder:
     def decode_batch(self, clips: list[torch.Tensor], *, as_pcm16: bool = False) -> list[torch.Tensor]:
         """Decode `(10, F_i)` code tensors into host float32 (or int16 if `as_pcm16`) waveforms.
 
-        Pads each bucket with ZAC-1's true `silence_frame` (never code 0) and trims hidden states
-        per exact clip length before `synthesize()` so padded frames cannot leak into clip endings.
+        Every clip needs at least one frame.
         """
-        if not clips:
-            return []
         by_bucket: dict[int, list[int]] = {}
         for i, c in enumerate(clips):
-            flen = int(c.shape[-1])
-            if flen <= 0:
-                continue
-            b_len = snap_vocoder_length(flen)
-            by_bucket.setdefault(b_len, []).append(i)
+            by_bucket.setdefault(snap_vocoder_length(int(c.shape[-1])), []).append(i)
 
-        results: list[torch.Tensor | None] = [None] * len(clips)
-        for i, c in enumerate(clips):
-            if int(c.shape[-1]) <= 0:
-                results[i] = torch.empty(0, dtype=torch.int16 if as_pcm16 else torch.float32)
-
+        results: list[torch.Tensor] = [None] * len(clips)
         with torch.cuda.device(self.device), torch.cuda.stream(self.stream):
             for t_pad, indices in by_bucket.items():
                 max_b = max(1, self.max_batch_frames // t_pad)
                 for start in range(0, len(indices), max_b):
                     g = indices[start : start + max_b]
-                    lens = [int(clips[i].shape[-1]) for i in g]
-                    # Initialize padded frames with true silence_frame (not code 0 which decodes to -21.6 dBFS)
-                    batch_codes = self.silence_frame.expand(len(g), 10, t_pad).clone()
-                    for row, (idx, flen) in enumerate(zip(g, lens)):
-                        c = clips[idx]
-                        if c.device != self.device or c.dtype != torch.long:
-                            c = c.to(device=self.device, dtype=torch.long, non_blocking=True)
-                        batch_codes[row, :, :flen] = c
+                    group = [clips[i] for i in g]
+                    try:
+                        pcms = self._decode_group(group, t_pad, as_pcm16)
+                    except torch.OutOfMemoryError:
+                        pcms = None  # retry outside of this block, whose traceback keeps the failed tensors alive
+                    if pcms is None:
+                        # The LM's stream caches freed blocks that this stream cannot reuse; hand them back
+                        log.warning("Vocoder ran out of GPU memory; emptying the allocator cache and retrying")
+                        torch.cuda.empty_cache()
+                        pcms = self._decode_group(group, t_pad, as_pcm16)
+                    for i, pcm in zip(g, pcms):
+                        results[i] = pcm
+        return results
 
-                    hidden = self._decode_trunk_graphed(batch_codes)
-                    # Determine hidden-time steps per code frame (16x upsampling in ZAC-1 trunk)
-                    h_time = int(hidden.shape[-1])
-                    steps_per_frame = h_time // t_pad
+    def _decode_group(self, clips: list[torch.Tensor], t_pad: int, as_pcm16: bool) -> list[torch.Tensor]:
+        """Decode clips of at most `t_pad` frames as one padded batch."""
+        lens = [int(c.shape[-1]) for c in clips]
+        batch_codes = torch.zeros((len(clips), 10, t_pad), dtype=torch.long, device=self.device)
+        for row, (c, flen) in enumerate(zip(clips, lens)):
+            batch_codes[row, :, :flen] = c
 
-                    # Group rows by exact frame length so synthesize() never runs iSTFT over padded tails
-                    by_exact: dict[int, list[int]] = {}
-                    for row, flen in enumerate(lens):
-                        by_exact.setdefault(flen, []).append(row)
+        hidden = self._decode_trunk_graphed(batch_codes)
+        steps_per_frame = int(hidden.shape[-1]) // t_pad
 
-                    slices: list[torch.Tensor | None] = [None] * len(g)
-                    for flen, rows in by_exact.items():
-                        h_sub = hidden[rows, :, : flen * steps_per_frame].contiguous()
-                        w_sub = self.model.synthesize(h_sub) * self.headroom_gain
-                        want_samples = flen * self.samples_per_frame
-                        for sub_r, orig_r in enumerate(rows):
-                            slices[orig_r] = w_sub[sub_r, :want_samples]
+        # Group rows by exact frame length so synthesize() never runs iSTFT over padded tails
+        by_exact: dict[int, list[int]] = {}
+        for row, flen in enumerate(lens):
+            by_exact.setdefault(flen, []).append(row)
 
-                    ordered_slices = [s for s in slices if s is not None]
-                    sizes = [s.numel() for s in ordered_slices]
-                    packed = torch.cat(ordered_slices)
-                    if as_pcm16:
-                        # Branchless GPU soft-limit + PCM16 quantize (zero host sync!) -> 2x less PCIe D2H
-                        abs_p = packed.abs()
-                        over = abs_p > 0.99
-                        s = torch.sign(packed)
-                        packed = torch.where(over, s * (0.99 + 0.01 * torch.tanh((abs_p - 0.99) / 0.01)), packed)
-                        packed = (packed.clamp(-1.0, 1.0) * 32767.0).round().to(torch.int16)
-                        host = torch.empty(packed.shape, dtype=torch.int16, pin_memory=True)
-                    else:
-                        host = torch.empty(packed.shape, dtype=torch.float32, pin_memory=True)
-                    host.copy_(packed, non_blocking=True)
-                    self.stream.synchronize()
-                    for idx, chunk in zip(g, host.split(sizes)):
-                        results[idx] = chunk
-        return [r for r in results if r is not None]
+        slices: list[torch.Tensor] = [None] * len(clips)
+        for flen, rows in by_exact.items():
+            wave = self.model.synthesize(hidden[rows, :, : flen * steps_per_frame]) * self.headroom_gain
+            for sub_r, row in enumerate(rows):
+                slices[row] = wave[sub_r]
+
+        packed = torch.cat(slices)
+        if as_pcm16:
+            # GPU soft-limit + PCM16 quantize, branchless to avoid a host sync
+            abs_p = packed.abs()
+            limited = torch.sign(packed) * (0.99 + 0.01 * torch.tanh((abs_p - 0.99) / 0.01))
+            packed = torch.where(abs_p > 0.99, limited, packed)
+            packed = (packed.clamp(-1.0, 1.0) * 32767.0).round().to(torch.int16)
+        host = torch.empty(packed.shape, dtype=packed.dtype, pin_memory=True)
+        host.copy_(packed, non_blocking=True)
+        self.stream.synchronize()
+        return list(host.split([s.numel() for s in slices]))

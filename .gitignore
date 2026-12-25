@@ -11,7 +11,7 @@ dist/
 .ruff_cache/
 *.wav
 *.safetensors
-*.safetensors.part
+*.part
 *.npy
 out/
 cache/

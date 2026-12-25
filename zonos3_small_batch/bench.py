@@ -1,4 +1,4 @@
-"""Micro-benchmarks, torch.profiler kernel breakdown, and E2E 361-passage Moby-Dick benchmark."""
+"""Micro-benchmarks with a torch.profiler kernel breakdown, and an end-to-end benchmark over a passages JSON file."""
 from __future__ import annotations
 
 import argparse
@@ -7,7 +7,6 @@ import json
 import statistics
 import subprocess
 import threading
-import time
 from pathlib import Path
 
 import torch
@@ -60,7 +59,7 @@ class GpuMonitor:
 
 @torch.inference_mode()
 def run_micro(args) -> dict:
-    """Measure step latency, theoretical LM RT, audio-head fix, MoE modes, and full vs keep2 vocoder."""
+    """Measure step latency, theoretical LM RT, the audio head's two GEMMs, and the full vs keep2 vocoder."""
     dev = torch.device("cuda", args.device)
     torch.cuda.set_device(dev)
     gpu_name = torch.cuda.get_device_name(dev)
@@ -71,18 +70,14 @@ def run_micro(args) -> dict:
     batch_sizes = [int(x) for x in args.batches.split(",")]
     max_b = max(batch_sizes)
 
-    # 1. Vocoder benchmark (full_mr vs keep2_plain)
     voc_results = {}
     if not args.skip_vocoder:
         for variant in ("full", "keep2"):
             print(f"\n--- Vocoder: {variant} ---", flush=True)
             dec = FastZacDecoder.from_variant(artifact, variant=variant, device=dev)
-            dec.warmup(lengths=(64, 150))
             voc_results[variant] = {"layers": list(dec.layer_counts), "timings": {}}
             for b in (1, 2, 4, 8):
                 for frames in (75, 150, 256):
-                    if b * frames > 2048:
-                        continue
                     codes = torch.randint(0, 4096, (b, 10, frames), dtype=torch.long, device=dev)
                     with torch.cuda.stream(dec.stream):
                         _ = dec._decode_raw(codes)
@@ -105,7 +100,6 @@ def run_micro(args) -> dict:
             gc.collect()
             torch.cuda.empty_cache()
 
-    # 2. LM decode step benchmark across batch sizes
     print(f"\n--- LM Decode Step Sweep (max_batch={max_b}, gdn={args.gdn_dtype}) ---", flush=True)
     blm = OfflineBatchLM.load(
         artifact,
@@ -114,13 +108,12 @@ def run_micro(args) -> dict:
         max_batch=max_b,
         kv_pages=max(1024, max_b * 6),
         buckets=batch_sizes,
-        head_gemm_mode="cublas",
         gdn_dtype=args.gdn_dtype,
         nvfp4_cache_path=args.nvfp4_cache,
     )
-    blm.warmup_and_capture(warm_prefill=True)
+    blm.warmup_and_capture()
 
-    # Populate each slot with 256 tokens of DIVERSE random context so all 256 MoE experts route realistically!
+    # Give each slot 256 random context tokens, so that the MoE routing covers all experts
     from zonos3.lm import PrefillItem
 
     gen = torch.Generator().manual_seed(1234)
@@ -137,14 +130,12 @@ def run_micro(args) -> dict:
     diverse_tokens = torch.randint(0, 4096, (max_b, 10), dtype=torch.int64, generator=gen).to(dev)
     for b in batch_sizes:
         # Point rows 0..b-1 at real slots 0..b-1 at pos=256 with distinct audio tokens per slot
-        slots = list(range(b))
         blm.dec_tokens[:b, :10] = diverse_tokens[:b]
         blm.dec_tokens[:b, 10] = 41088
         blm.dec_pos[:b] = 256
         blm.dec_seqused[:b] = 257
-        blm.dec_slots[:b] = torch.tensor(slots, dtype=torch.int32, device=dev)
-        blm.dec_active[:b] = 0  # freeze pos at 256 during timing
-        blm.dec_done[:b] = 1
+        blm.dec_slots[:b] = torch.arange(b, dtype=torch.int32, device=dev)
+        blm.dec_done[:b] = 1  # freezes pos at 256 during timing
         blm.dec_pages[:b] = blm.lm.page_table_host[:b].to(dev)
         torch.cuda.synchronize(dev)
 
@@ -166,7 +157,6 @@ def run_micro(args) -> dict:
         lm_results[str(b)] = {"ms_median": round(med, 3), "ms_min": round(min(times), 3), "lm_rt_x": round(rtx, 1)}
         print(f"  B={b:3d}: {med:6.2f} ms (min {min(times):6.2f} ms) -> {rtx:6.1f}x LM RT", flush=True)
 
-    # 3. Audio head comparison: upstream skinny_gemm vs cuBLAS torch.mm
     head_results = {}
     print("\n--- Audio Head (40980 x 2560): skinny_gemm vs cuBLAS torch.mm ---", flush=True)
     from zonos3.kernels.linear import linear as upstream_linear
@@ -192,19 +182,12 @@ def run_micro(args) -> dict:
         print(f"  B={b:3d}: upstream={row_res['skinny_upstream']:.3f} ms  cublas={row_res['cublas_mm']:.3f} ms  "
               f"({row_res['skinny_upstream']/max(1e-6, row_res['cublas_mm']):.2f}x speedup)", flush=True)
 
-    # 4. Eager kernel profile at max_b and at 64 (to see exact bottleneck shares!)
+    # Eager kernel profile, on the rows the sweep above left in place (only its sampled tokens need a reset)
     prof_results = {}
     from torch.profiler import ProfilerActivity, profile
 
     for pb in sorted({b for b in (64, 128, 256, max_b) if b in batch_sizes}):
         blm.dec_tokens[:pb, :10] = diverse_tokens[:pb]
-        blm.dec_tokens[:pb, 10] = 41088
-        blm.dec_pos[:pb] = 256
-        blm.dec_seqused[:pb] = 257
-        blm.dec_slots[:pb] = torch.arange(pb, dtype=torch.int32, device=dev)
-        blm.dec_active[:pb] = 0
-        blm.dec_done[:pb] = 1
-        blm.dec_pages[:pb] = blm.lm.page_table_host[:pb].to(dev)
         blm._step_body(pb)
         torch.cuda.synchronize(dev)
         with profile(activities=[ProfilerActivity.CUDA]) as prof:
@@ -239,16 +222,11 @@ def run_micro(args) -> dict:
 
 
 def run_e2e(args) -> dict:
-    """Run exact 361-passage Moby-Dick EN benchmark with Rupert voice."""
+    """Synthesize the passages of `--passages-json` with the `--ref-wav` voice and report throughput."""
     data = json.loads(Path(args.passages_json).read_text(encoding="utf-8"))
     count = args.count or int(data["eval_count"])
     passages = data["passages"][:count]
     reqs = [{"id": f"{int(p['index']):06d}", "input": p["text"], "seed": int(p["seed"])} for p in passages]
-
-    ref_text = args.ref_text or (
-        "Current state-of-the-art on-device TTS models sacrifice cloning quality, controllability, "
-        "and multilingual performance for the ability to operate in real time on weaker hardware."
-    )
 
     print(
         f"\n=== E2E BENCHMARK: precision={args.precision} zac={args.zac} batch={args.batch} "
@@ -258,7 +236,7 @@ def run_e2e(args) -> dict:
     engine = BatchEngine(
         artifact=args.artifact,
         voice=str(args.ref_wav),
-        ref_text=ref_text,
+        ref_text=args.ref_text,
         language=args.language,
         precision=args.precision,
         zac_variant=args.zac,
@@ -294,7 +272,7 @@ def run_e2e(args) -> dict:
         f"-> {stats['rt_x']:.2f}x RT (+boot: {stats['rt_x_with_boot']:.2f}x, boot={stats['boot_s']:.1f}s "
         f"[lm={stats['load_lm_s']:.1f}s cap={stats['warmup_s']:.1f}s pfx={stats['prefix_s']:.1f}s] norm={stats['norm_s']:.2f}s) | "
         f"avg_batch={stats['avg_batch']:.1f} prefill={stats['prefill_s']:.2f}s decode={stats['decode_s']:.2f}s "
-        f"voc_wait={stats['voc_wait_s']:.2f}s retries={stats['retries']} | "
+        f"zac_wait={stats['zac_wait_s']:.2f}s retries={stats['retries']} | "
         f"VRAM={gpu_stats.get('gpu_vram_max_mib')} MiB util={gpu_stats.get('gpu_util_mean')}% "
         f"power={gpu_stats.get('gpu_power_mean_w')}W",
         flush=True,

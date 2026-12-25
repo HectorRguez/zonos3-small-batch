@@ -3,7 +3,7 @@
 Replaces per-step CPU RNG (`Uniforms`), per-step `AudioSpan.controls()` / `SamplerInputs.upload()`,
 and per-step `AudioSpan.push()` / `StepInputs.upload()` so a single CUDA graph executes:
   LM trunk -> Audio Head GEMM -> prep_step_controls -> sample -> recent_push -> advance_step
-allowing K back-to-back GPU decode steps with ZERO host syncs and ZERO per-step H2D/D2H copies.
+allowing K back-to-back GPU decode steps without host syncs or per-step H2D/D2H copies.
 """
 from __future__ import annotations
 
@@ -12,7 +12,6 @@ import logging
 import torch
 
 _log = logging.getLogger(__name__)
-_CUTE_IMPORT_ERROR: str | None = None
 
 N_CODEBOOKS = 10
 EOA = 4096
@@ -62,7 +61,6 @@ def prep_step_controls_ref(
 def advance_step_ref(
     sampled: torch.Tensor,
     slots: torch.Tensor,
-    active: torch.Tensor,
     gen_step: torch.Tensor,
     eos_end: torch.Tensor,
     done: torch.Tensor,
@@ -73,7 +71,7 @@ def advance_step_ref(
 ) -> None:
     """Pure-PyTorch reference matching AudioSpan.push() + next-step StepInputs update."""
     dev = sampled.device
-    live = (active != 0) & (done == 0)
+    live = done == 0
 
     next_tokens[:, :N_CODEBOOKS] = sampled
     next_tokens[:, N_CODEBOOKS] = TEXT_PAD
@@ -101,7 +99,7 @@ def advance_step_ref(
     seqused_k.copy_(torch.where(still_going, seqused_k + 1, seqused_k))
 
 
-# --------------------------------------------------------------------------------------------- CuTe DSL kernels (SM90)
+# --------------------------------------------------------------------------------------------- CuTe DSL kernels
 _HAVE_CUTE = False
 try:
     import cutlass
@@ -162,10 +160,10 @@ try:
 
         @cute.jit
         def __call__(
-            self, sampled, slots, active, gen_step, eos_end, done, pos, seqused_k, next_tokens, slot_codes, stream
+            self, sampled, slots, gen_step, eos_end, done, pos, seqused_k, next_tokens, slot_codes, stream
         ):
             self.kernel(
-                sampled, slots, active, gen_step, eos_end, done, pos, seqused_k, next_tokens, slot_codes
+                sampled, slots, gen_step, eos_end, done, pos, seqused_k, next_tokens, slot_codes
             ).launch(grid=[sampled.shape[0], 1, 1], block=[32, 1, 1], stream=stream, use_pdl=True)
 
         @cute.kernel
@@ -173,7 +171,6 @@ try:
             self,
             sampled: cute.Tensor,
             slots: cute.Tensor,
-            active: cute.Tensor,
             gen_step: cute.Tensor,
             eos_end: cute.Tensor,
             done: cute.Tensor,
@@ -186,7 +183,7 @@ try:
             m, _, _ = cute.arch.block_idx()
             cute.arch.griddepcontrol_wait()
 
-            is_live = Int32(1) if (active[m] != Uint8(0) and done[m] == Uint8(0)) else Int32(0)
+            is_live = Int32(1) if done[m] == Uint8(0) else Int32(0)
             s = slots[m]
             j = gen_step[m]
             max_buf = slot_codes.shape[1] - Int32(1)
@@ -241,7 +238,6 @@ try:
             AdvanceStep(),
             _zcommon.fake(Int64, (None, N_CODEBOOKS)),
             _zcommon.fake(Int32, (None,)),
-            _zcommon.fake(Uint8, (None,)),
             _zcommon.fake(Int32, (None,)),
             _zcommon.fake(Int32, (None,)),
             _zcommon.fake(Uint8, (None,)),
@@ -254,9 +250,7 @@ try:
 
     _HAVE_CUTE = True
 except Exception as _exc:
-    _HAVE_CUTE = False
-    _CUTE_IMPORT_ERROR = repr(_exc)
-    _log.warning("CuTe batch sampler kernels unavailable (%s); using PyTorch fallback", _CUTE_IMPORT_ERROR)
+    _log.warning("CuTe batch sampler kernels unavailable (%r); using PyTorch fallback", _exc)
 
 
 def prep_step_controls(
@@ -267,10 +261,8 @@ def prep_step_controls(
     u_out: torch.Tensor,
     allow_eoa_out: torch.Tensor,
     force_out: torch.Tensor,
-    *,
-    use_cute: bool = True,
 ) -> None:
-    if use_cute and _HAVE_CUTE and gen_step.is_cuda:
+    if _HAVE_CUTE and gen_step.is_cuda:
         _compile_prep()(gen_step, max_frames, eos_end, slot_seed, u_out, allow_eoa_out, force_out)
     else:
         prep_step_controls_ref(gen_step, max_frames, eos_end, slot_seed, u_out, allow_eoa_out, force_out)
@@ -279,7 +271,6 @@ def prep_step_controls(
 def advance_step(
     sampled: torch.Tensor,
     slots: torch.Tensor,
-    active: torch.Tensor,
     gen_step: torch.Tensor,
     eos_end: torch.Tensor,
     done: torch.Tensor,
@@ -287,19 +278,15 @@ def advance_step(
     seqused_k: torch.Tensor,
     next_tokens: torch.Tensor,
     slot_codes: torch.Tensor,
-    *,
-    use_cute: bool = True,
 ) -> None:
-    if use_cute and _HAVE_CUTE and sampled.is_cuda:
-        _compile_advance()(sampled, slots, active, gen_step, eos_end, done, pos, seqused_k, next_tokens, slot_codes)
+    if _HAVE_CUTE and sampled.is_cuda:
+        _compile_advance()(sampled, slots, gen_step, eos_end, done, pos, seqused_k, next_tokens, slot_codes)
     else:
-        advance_step_ref(sampled, slots, active, gen_step, eos_end, done, pos, seqused_k, next_tokens, slot_codes)
+        advance_step_ref(sampled, slots, gen_step, eos_end, done, pos, seqused_k, next_tokens, slot_codes)
 
 
 def unshear_gpu_codes(slot_codes: torch.Tensor, slot: int, eos_end: int) -> torch.Tensor:
     """Un-shear `[max_rows, 10]` delayed codes on device -> `(10, eos_end)` int64 codes in [0, 4095]."""
-    if eos_end <= 0:
-        return torch.empty((N_CODEBOOKS, 0), dtype=torch.long, device=slot_codes.device)
     dev = slot_codes.device
     f_idx = torch.arange(eos_end, device=dev, dtype=torch.long)[:, None]
     c_idx = torch.arange(N_CODEBOOKS, device=dev, dtype=torch.long)[None, :]

@@ -6,13 +6,13 @@ Replaces the 4 Hopper-only (`sm_90a`) components of `Zyphra/ZONOS3-Small`:
   2. `linear.linear`: cuBLASLt (`torch.mm` / `torch.addmm`) using native Blackwell BF16 Tensor Cores.
   3. `attention.attention`: CUDA-graph-safe Triton paged causal GQA FlashAttention (decode + end-aligned varlen prefill).
   4. `delta_rule_prefill`: Triton recurrent GDN prefill matching `GdnStep16` V-major `[HV, V, K]` state layout.
-  5. `nvfp4_moe`: Zero-repack, CUDA-graph-safe Triton fused W4A16 NVFP4 MoE (branchless 4-op E2M1->BF16 bitcast
-     dequantization + `tl.dot` on Blackwell Tensor Cores) operating directly on compact pruned `[K_l, ...]` tensors.
+  5. NVFP4 MoE: CUDA-graph-safe Triton W4A16 kernels (E2M1->BF16 bitcast dequantization + `tl.dot`) that work on the
+     compact pruned `[K_l, ...]` tensors as stored. `batch_lm`'s MoE hook calls them, not a patched upstream name.
 """
 from __future__ import annotations
 
+import functools
 import logging
-import math
 import os
 from pathlib import Path
 
@@ -23,28 +23,10 @@ log = logging.getLogger(__name__)
 HIDDEN_SIZE = 640
 INTERMEDIATE_SIZE = 2560
 TOP_K = 8
-GROUP_SIZE = 16
 PAGE_SIZE = 128
 SOFTMAX_SCALE = 128.0 ** -0.5
 
 _SM120_PATCHED = False
-
-
-def is_sm120_or_non_hopper(device: torch.device | int = 0) -> bool:
-    if not torch.cuda.is_available():
-        return False
-    major, _ = torch.cuda.get_device_capability(device)
-    return major != 9
-
-
-def e2m1_nibbles_to_bf16_bits_ref(codes: torch.Tensor) -> torch.Tensor:
-    """Reference 4-op branchless E2M1 (uint8 0..15) -> BF16 bit pattern (uint16/int32) matching Triton kernel."""
-    c = codes.to(torch.int32)
-    mag = c & 7
-    sign = (c & 8) << 12
-    # mag=0 -> 0x0000 (0.0), mag=1 -> 0x3F00 (0.5), mag>=2 -> 0x3F00 + (mag << 6) (1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
-    mag_bits = torch.where(mag <= 1, mag * 0x3F00, 0x3F00 + (mag << 6))
-    return (sign | mag_bits).to(torch.uint16).view(torch.bfloat16)
 
 
 try:
@@ -94,7 +76,7 @@ if _HAVE_TRITON:
             start_n = blk * BLOCK_N
             pos = start_n + offs_n
             n_mask = pos < seq_len
-            # Within a BLOCK_N=32 block aligned to 32 inside PAGE=128, all tokens share one physical page!
+            # Within a BLOCK_N=32 block aligned to 32 inside PAGE=128, all tokens share one physical page
             page_idx = start_n // PAGE
             page_id = tl.load(PT_ptr + b * stride_ptb + page_idx * stride_ptp)
             page_off = pos - page_idx * PAGE
@@ -205,15 +187,14 @@ if _HAVE_TRITON:
         stride_on, stride_oh, stride_od,
         scale: tl.constexpr,
         HD: tl.constexpr,       # 128
-        BLOCK_V: tl.constexpr,  # 32 (4 blocks per V-head -> tiny register footprint, huge occupancy!)
-        HAS_SLOTS: tl.constexpr,
+        BLOCK_V: tl.constexpr,  # 32 (4 blocks per V-head -> small register footprint)
     ):
         v_blk = tl.program_id(0)
         hv = tl.program_id(1)
         seq_id = tl.program_id(2)
         hq = hv // 2
 
-        slot = tl.load(SlotIdx_ptr + seq_id) if HAS_SLOTS else seq_id
+        slot = tl.load(SlotIdx_ptr + seq_id)
         t_start = tl.load(Cu_ptr + seq_id)
         t_end = tl.load(Cu_ptr + seq_id + 1)
 
@@ -233,9 +214,7 @@ if _HAVE_TRITON:
             # Old-state dot with k: dk[v] = sum_k S[v, k] * k[k]
             dk = tl.sum(S * k[None, :], axis=1)
             vn = (v - a * dk) * b
-            # Update S <- a * S + vn[:, None] * k[None, :]
             S = a * S + vn[:, None] * k[None, :]
-            # Output o[v] = (S @ q) * scale
             o = tl.sum(S * q[None, :], axis=1) * scale
             tl.store(Out_ptr + t * stride_on + hv * stride_oh + offs_v * stride_od, o.to(tl.bfloat16))
 
@@ -250,6 +229,7 @@ if _HAVE_TRITON:
         lo = (packed_u8 & 0xF).to(tl.int32)
         hi = ((packed_u8 >> 4) & 0xF).to(tl.int32)
 
+        # mag=0 -> 0x0000 (0.0), mag=1 -> 0x3F00 (0.5), mag>=2 -> 0x3F00 + (mag << 6) (1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
         lo_mag = lo & 7
         lo_bits = ((lo & 8) << 12) | tl.where(lo_mag <= 1, lo_mag * 0x3F00, 0x3F00 + (lo_mag << 6))
         hi_mag = hi & 7
@@ -270,6 +250,23 @@ if _HAVE_TRITON:
         hi_bf = hi_bf * sc_half
         joined = tl.join(lo_bf, hi_bf)  # [BN, BK_HALF, 2]
         return tl.reshape(joined, (BN, BK_HALF * 2))
+
+    @triton.jit
+    def _load_nvfp4_tile(
+        W_ptr, S_ptr, e, offs_n, offs_kb, offs_ks, k_start,
+        stride_we, stride_wn, stride_wk,
+        stride_se, stride_sn, stride_sk,
+    ):
+        """Load and dequantize the `[BLOCK_N, BLOCK_K]` weight tile of expert `e` starting at column `k_start`."""
+        packed = tl.load(
+            W_ptr + e * stride_we + offs_n[:, None] * stride_wn + (k_start // 2 + offs_kb[None, :]) * stride_wk,
+            eviction_policy="evict_first",
+        )
+        scale = tl.load(
+            S_ptr + e * stride_se + offs_n[:, None] * stride_sn + (k_start // 16 + offs_ks[None, :]) * stride_sk,
+            eviction_policy="evict_first",
+        )
+        return _nvfp4_dequant_tile(packed, scale)
 
     @triton.jit
     def _sm120_route_remap_kernel(
@@ -295,89 +292,28 @@ if _HAVE_TRITON:
         # Pick top-8 descending with lowest-index tie-break (matches upstream Route)
         neg_inf = -1.0e38
         max_l = tl.full((), neg_inf, dtype=tl.float32)
-        sel_l0 = max_l
-        sel_l1 = max_l
-        sel_l2 = max_l
-        sel_l3 = max_l
-        sel_l4 = max_l
-        sel_l5 = max_l
-        sel_l6 = max_l
-        sel_l7 = max_l
-        z0 = tl.full((), 0, dtype=tl.int32)
-        sel_i0 = z0
-        sel_i1 = z0
-        sel_i2 = z0
-        sel_i3 = z0
-        sel_i4 = z0
-        sel_i5 = z0
-        sel_i6 = z0
-        sel_i7 = z0
-
+        sel_l = ()
+        sel_i = ()
         for k in tl.static_range(0, TOP_K_C):
             idx = tl.argmax(scores, axis=0).to(tl.int32)
             is_pick = offs == idx
             l_pick = tl.sum(tl.where(is_pick, logits, 0.0), axis=0).to(tl.float32)
             scores = tl.where(is_pick, neg_inf, scores)
             max_l = tl.maximum(max_l, l_pick)
-            if k == 0:
-                sel_l0 = l_pick
-                sel_i0 = idx
-            if k == 1:
-                sel_l1 = l_pick
-                sel_i1 = idx
-            if k == 2:
-                sel_l2 = l_pick
-                sel_i2 = idx
-            if k == 3:
-                sel_l3 = l_pick
-                sel_i3 = idx
-            if k == 4:
-                sel_l4 = l_pick
-                sel_i4 = idx
-            if k == 5:
-                sel_l5 = l_pick
-                sel_i5 = idx
-            if k == 6:
-                sel_l6 = l_pick
-                sel_i6 = idx
-            if k == 7:
-                sel_l7 = l_pick
-                sel_i7 = idx
+            sel_l += (l_pick,)
+            sel_i += (idx,)
 
-        p0 = tl.exp(sel_l0 - max_l)
-        p1 = tl.exp(sel_l1 - max_l)
-        p2 = tl.exp(sel_l2 - max_l)
-        p3 = tl.exp(sel_l3 - max_l)
-        p4 = tl.exp(sel_l4 - max_l)
-        p5 = tl.exp(sel_l5 - max_l)
-        p6 = tl.exp(sel_l6 - max_l)
-        p7 = tl.exp(sel_l7 - max_l)
-        inv_s = 1.0 / (p0 + p1 + p2 + p3 + p4 + p5 + p6 + p7)
+        p = ()
+        for k in tl.static_range(0, TOP_K_C):
+            p += (tl.exp(sel_l[k] - max_l),)
+        total = p[0]
+        for k in tl.static_range(1, TOP_K_C):
+            total += p[k]
+        inv_s = 1.0 / total
 
         for k in tl.static_range(0, TOP_K_C):
-            pk = p0 * inv_s
-            ik = sel_i0
-            if k == 1:
-                pk = p1 * inv_s
-                ik = sel_i1
-            if k == 2:
-                pk = p2 * inv_s
-                ik = sel_i2
-            if k == 3:
-                pk = p3 * inv_s
-                ik = sel_i3
-            if k == 4:
-                pk = p4 * inv_s
-                ik = sel_i4
-            if k == 5:
-                pk = p5 * inv_s
-                ik = sel_i5
-            if k == 6:
-                pk = p6 * inv_s
-                ik = sel_i6
-            if k == 7:
-                pk = p7 * inv_s
-                ik = sel_i7
+            pk = p[k] * inv_s
+            ik = sel_i[k]
             if HAS_REMAP:
                 rm = tl.load(Remap_ptr + ik)
                 valid = rm >= 0
@@ -393,7 +329,7 @@ if _HAVE_TRITON:
         N_PAD: tl.constexpr,       # power of 2 >= n_pairs (e.g. 512 or 1024)
         SENTINEL: tl.constexpr = 1024,
     ):
-        """1-CTA in-register bitonic sort of `(expert_id << 16) | pair_idx` (zero temp alloc!)."""
+        """1-CTA in-register bitonic sort of `(expert_id << 16) | pair_idx` (no temp alloc)."""
         offs = tl.arange(0, N_PAD)
         mask = offs < n_pairs
         eid = tl.load(FlatIds_ptr + offs, mask=mask, other=SENTINEL).to(tl.int32)
@@ -450,26 +386,18 @@ if _HAVE_TRITON:
                     eviction_policy="evict_last",
                 ).to(tl.bfloat16)
 
-                wg_p = tl.load(
-                    Wgate_ptr + e * stride_we + offs_n[:, None] * stride_wn + (k_start // 2 + offs_kb[None, :]) * stride_wk,
-                    eviction_policy="evict_first",
+                wg = _load_nvfp4_tile(
+                    Wgate_ptr, Sgate_ptr, e, offs_n, offs_kb, offs_ks, k_start,
+                    stride_we, stride_wn, stride_wk,
+                    stride_se, stride_sn, stride_sk,
                 )
-                sg_p = tl.load(
-                    Sgate_ptr + e * stride_se + offs_n[:, None] * stride_sn + (k_start // 16 + offs_ks[None, :]) * stride_sk,
-                    eviction_policy="evict_first",
-                )
-                wg = _nvfp4_dequant_tile(wg_p, sg_p)
                 acc_gate = tl.dot(x, tl.trans(wg), acc=acc_gate)
 
-                wu_p = tl.load(
-                    Wup_ptr + e * stride_we + offs_n[:, None] * stride_wn + (k_start // 2 + offs_kb[None, :]) * stride_wk,
-                    eviction_policy="evict_first",
+                wu = _load_nvfp4_tile(
+                    Wup_ptr, Sup_ptr, e, offs_n, offs_kb, offs_ks, k_start,
+                    stride_we, stride_wn, stride_wk,
+                    stride_se, stride_sn, stride_sk,
                 )
-                su_p = tl.load(
-                    Sup_ptr + e * stride_se + offs_n[:, None] * stride_sn + (k_start // 16 + offs_ks[None, :]) * stride_sk,
-                    eviction_policy="evict_first",
-                )
-                wu = _nvfp4_dequant_tile(wu_p, su_p)
                 acc_up = tl.dot(x, tl.trans(wu), acc=acc_up)
 
             g = acc_gate * gscale
@@ -523,15 +451,11 @@ if _HAVE_TRITON:
                     other=0.0,
                     eviction_policy="evict_last",
                 ).to(tl.bfloat16)
-                w2_p = tl.load(
-                    W2_ptr + e * stride_we + offs_n[:, None] * stride_wn + (k_start // 2 + offs_kb[None, :]) * stride_wk,
-                    eviction_policy="evict_first",
+                w2 = _load_nvfp4_tile(
+                    W2_ptr, S2_ptr, e, offs_n, offs_kb, offs_ks, k_start,
+                    stride_we, stride_wn, stride_wk,
+                    stride_se, stride_sn, stride_sk,
                 )
-                s2_p = tl.load(
-                    S2_ptr + e * stride_se + offs_n[:, None] * stride_sn + (k_start // 16 + offs_ks[None, :]) * stride_sk,
-                    eviction_policy="evict_first",
-                )
-                w2 = _nvfp4_dequant_tile(w2_p, s2_p)
                 acc = tl.dot(a, tl.trans(w2), acc=acc)
 
             out = acc * (dscale * w_tok[:, None])
@@ -547,7 +471,6 @@ if _HAVE_TRITON:
         stride_op, stride_od,
         stride_yt, stride_yd,
         TOP_K_C: tl.constexpr,   # 8
-        D_DIM: tl.constexpr,     # 640
         BLOCK_D: tl.constexpr,   # 128
     ):
         """Fast 1-pass L2-resident reduction: Y[t, d] = sum_{k=0..7} PairOut[t*8+k, d] in fp32 -> bf16."""
@@ -560,16 +483,13 @@ if _HAVE_TRITON:
             acc += tl.load(PairOut_ptr + (base + k) * stride_op + offs_d * stride_od).to(tl.float32)
         tl.store(Y_ptr + t * stride_yt + offs_d * stride_yd, acc.to(tl.bfloat16))
 
-    @triton.jit(do_not_specialize=["n_pairs", "n_experts"])
+    @triton.jit(do_not_specialize=["n_pairs"])
     def _build_expert_ranges_kernel(
         SortedIds_ptr, ExpStarts_ptr, ExpEnds_ptr,
         n_pairs,
-        n_experts,
     ):
-        """Find `[start, end)` in sorted `expert_ids` for each expert via binary search (zero host sync!)."""
+        """Find `[start, end)` in sorted `expert_ids` for each expert via binary search (no host sync)."""
         e = tl.program_id(0)
-        if e >= n_experts:
-            return
         # Lower bound: first index where SortedIds[i] >= e
         lo = 0
         hi = n_pairs
@@ -597,7 +517,7 @@ if _HAVE_TRITON:
 
 
 # ------------------------------------------------------------------ Python dispatchers & workspace
-# Fixed-size immortal workspace per device so captured CUDA graphs NEVER hold dangling pointers.
+# Fixed-size immortal workspace per device so captured CUDA graphs never hold dangling pointers.
 _SM120_MOE_CHUNK_TOKENS = 512
 _SM120_MOE_WS: dict[torch.device, dict[str, torch.Tensor]] = {}
 
@@ -615,7 +535,7 @@ SM120_MOE_CFG: dict[str, int] = {
 }
 
 
-def _get_sm120_moe_ws(device: torch.device, max_experts: int = 256) -> dict[str, torch.Tensor]:
+def _get_sm120_moe_ws(device: torch.device) -> dict[str, torch.Tensor]:
     ws = _SM120_MOE_WS.get(device)
     if ws is None:
         cap = _SM120_MOE_CHUNK_TOKENS
@@ -625,8 +545,8 @@ def _get_sm120_moe_ws(device: torch.device, max_experts: int = 256) -> dict[str,
             "y_buf": torch.empty((cap, HIDDEN_SIZE), dtype=torch.bfloat16, device=device),
             "sorted_ids": torch.empty(cap * TOP_K, dtype=torch.int32, device=device),
             "sorted_pairs": torch.empty(cap * TOP_K, dtype=torch.int32, device=device),
-            "exp_starts": torch.empty(max(256, max_experts), dtype=torch.int32, device=device),
-            "exp_ends": torch.empty(max(256, max_experts), dtype=torch.int32, device=device),
+            "exp_starts": torch.empty(256, dtype=torch.int32, device=device),
+            "exp_ends": torch.empty(256, dtype=torch.int32, device=device),
         }
         _SM120_MOE_WS[device] = ws
     return ws
@@ -641,19 +561,12 @@ def prepare_sm120_nvfp4_weights(
     w2_global_scale: torch.Tensor,
     *,
     device: torch.device,
-    interleaved_up_gate: bool = True,
 ) -> dict[str, torch.Tensor]:
-    """Store raw NVFP4 weights cleanly separated into contiguous gate/up/down tensors (0 byte overhead!)."""
-    if interleaved_up_gate:
-        w_up = w13_packed[:, 0::2].contiguous().to(device)
-        w_gate = w13_packed[:, 1::2].contiguous().to(device)
-        s_up = w13_block_scale[:, 0::2].contiguous().to(device)
-        s_gate = w13_block_scale[:, 1::2].contiguous().to(device)
-    else:
-        w_gate = w13_packed[:, :INTERMEDIATE_SIZE].contiguous().to(device)
-        w_up = w13_packed[:, INTERMEDIATE_SIZE:].contiguous().to(device)
-        s_gate = w13_block_scale[:, :INTERMEDIATE_SIZE].contiguous().to(device)
-        s_up = w13_block_scale[:, INTERMEDIATE_SIZE:].contiguous().to(device)
+    """Split the stored w13 rows (up on even rows, gate on odd rows) into contiguous gate/up tensors on `device`."""
+    w_up = w13_packed[:, 0::2].contiguous().to(device)
+    w_gate = w13_packed[:, 1::2].contiguous().to(device)
+    s_up = w13_block_scale[:, 0::2].contiguous().to(device)
+    s_gate = w13_block_scale[:, 1::2].contiguous().to(device)
 
     return {
         "sm120": True,
@@ -682,15 +595,12 @@ def sm120_nvfp4_moe_forward(
     """CUDA-graph-safe fused SM120 NVFP4 MoE for both decode (T<=512) and prefill (any T, chunked)."""
     assert _HAVE_TRITON, f"Triton required for SM120 NVFP4 MoE ({_TRITON_ERR})"
     T = int(x.shape[0])
-    if T == 0:
-        if out is not None:
-            return out
+    if out is None:
         out_dim = latent_up_weight.shape[0] if latent_up_weight is not None else HIDDEN_SIZE
-        return torch.empty((0, out_dim), dtype=torch.bfloat16, device=x.device)
+        out = torch.empty((T, out_dim), dtype=torch.bfloat16, device=x.device)
+    if T == 0:
+        return out
     if T > _SM120_MOE_CHUNK_TOKENS:
-        if out is None:
-            out_dim = latent_up_weight.shape[0] if latent_up_weight is not None else HIDDEN_SIZE
-            out = torch.empty((T, out_dim), dtype=torch.bfloat16, device=x.device)
         for start in range(0, T, _SM120_MOE_CHUNK_TOKENS):
             end = min(T, start + _SM120_MOE_CHUNK_TOKENS)
             sm120_nvfp4_moe_forward(
@@ -705,21 +615,15 @@ def sm120_nvfp4_moe_forward(
         return out
 
     E = int(prepared["n_experts"])
-    ws = _get_sm120_moe_ws(x.device, max_experts=E)
+    ws = _get_sm120_moe_ws(x.device)
 
     n_pairs = T * TOP_K
-    flat_ids = topk_ids.reshape(-1)
-    if flat_ids.dtype != torch.int32:
-        flat_ids = flat_ids.to(torch.int32)
-    flat_w = topk_weights.reshape(-1)
-    if flat_w.dtype != torch.float32:
-        flat_w = flat_w.to(torch.float32)
+    flat_ids = topk_ids.reshape(-1).to(torch.int32)
+    flat_w = topk_weights.reshape(-1).to(torch.float32)
 
     if n_pairs <= 1024:
-        # 1-CTA in-register bitonic sort: zero CUB temp allocations inside CUDA graphs!
-        n_pad = 1 << (n_pairs - 1).bit_length()
-        if n_pad < 64:
-            n_pad = 64
+        # 1-CTA in-register bitonic sort: no CUB temp allocations inside CUDA graphs
+        n_pad = max(64, 1 << (n_pairs - 1).bit_length())
         sorted_ids = ws["sorted_ids"][:n_pairs]
         sorted_pairs = ws["sorted_pairs"][:n_pairs]
         _sm120_sort_pairs_kernel[(1,)](
@@ -729,14 +633,13 @@ def sm120_nvfp4_moe_forward(
         )
     else:
         sorted_ids, sorted_pairs_i64 = torch.sort(flat_ids, stable=False)
-        sorted_pairs = ws["sorted_pairs"][:n_pairs]
-        sorted_pairs.copy_(sorted_pairs_i64.to(torch.int32))
+        sorted_pairs = sorted_pairs_i64.to(torch.int32)
 
     exp_starts = ws["exp_starts"][:E]
     exp_ends = ws["exp_ends"][:E]
     _build_expert_ranges_kernel[(E,)](
         sorted_ids, exp_starts, exp_ends,
-        n_pairs, E,
+        n_pairs,
     )
 
     act = ws["act"][:n_pairs]
@@ -776,26 +679,19 @@ def sm120_nvfp4_moe_forward(
         num_warps=cfg["warps_dn"], num_stages=cfg["stages_dn"],
     )
 
-    y = ws["y_buf"][:T] if (latent_up_weight is not None or out is None) else out
+    y = out if latent_up_weight is None else ws["y_buf"][:T]
     _nvfp4_moe_reduce_kernel[(HIDDEN_SIZE // 128, T)](
         pair_out, y,
         pair_out.stride(0), pair_out.stride(1),
         y.stride(0), y.stride(1),
-        TOP_K_C=TOP_K, D_DIM=HIDDEN_SIZE, BLOCK_D=128,
+        TOP_K_C=TOP_K, BLOCK_D=128,
         num_warps=4,
     )
 
     if latent_up_weight is None:
-        return y if out is not None else y.clone()
-
+        return out
     # Fused latent_up (+ residual) contract matching upstream nvfp4_moe_forward
-    if out is None:
-        out = torch.empty((T, latent_up_weight.shape[0]), dtype=torch.bfloat16, device=x.device)
-    if residual is None:
-        torch.mm(y, latent_up_weight.mT, out=out)
-    else:
-        torch.addmm(residual, y, latent_up_weight.mT, out=out)
-    return out
+    return sm120_linear(y, latent_up_weight, residual, out)
 
 
 def sm120_route_and_remap(
@@ -812,30 +708,17 @@ def sm120_route_and_remap(
         return w, ids
     experts = int(bias.shape[0])
     latent = int(raw.shape[1]) - experts
-    if _HAVE_TRITON and experts == 256 and top_k == TOP_K and raw.is_cuda:
-        has_remap = remap is not None
-        rm_ptr = remap if has_remap else ids
-        _sm120_route_remap_kernel[(n,)](
-            raw, rstd, bias, rm_ptr, w, ids,
-            raw.stride(0), raw.stride(1),
-            w.stride(0), w.stride(1),
-            ids.stride(0), ids.stride(1),
-            LATENT=latent, N_EXPERTS=256, TOP_K_C=TOP_K, HAS_REMAP=has_remap,
-            num_warps=4,
-        )
-        return w, ids
-    # Fallback
-    logits = raw[:, latent:].float() * rstd[:, None]
-    _, topk_idx = torch.topk(logits - bias[None, :], k=top_k, dim=-1, largest=True, sorted=True)
-    sel = torch.gather(logits, 1, topk_idx)
-    probs = torch.softmax(sel, dim=-1)
-    if remap is not None:
-        mapped = remap[topk_idx]
-        valid = mapped >= 0
-        topk_idx = mapped.clamp_min(0)
-        probs = probs * valid.to(probs.dtype)
-    w.copy_(probs)
-    ids.copy_(topk_idx.to(torch.int32))
+    assert _HAVE_TRITON, f"Triton required for the SM120 router ({_TRITON_ERR})"
+    assert experts == 256 and top_k == TOP_K, f"SM120 router supports 256 experts and top-{TOP_K}, got {experts}/{top_k}"
+    has_remap = remap is not None
+    _sm120_route_remap_kernel[(n,)](
+        raw, rstd, bias, remap if has_remap else ids, w, ids,
+        raw.stride(0), raw.stride(1),
+        w.stride(0), w.stride(1),
+        ids.stride(0), ids.stride(1),
+        LATENT=latent, N_EXPERTS=256, TOP_K_C=TOP_K, HAS_REMAP=has_remap,
+        num_warps=4,
+    )
     return w, ids
 
 
@@ -941,9 +824,6 @@ def sm120_delta_rule_prefill(
     beta: torch.Tensor | None,
     cu_seqlens: torch.Tensor,
     scale: float,
-    state_checkpoints: torch.Tensor | None = None,
-    checkpoint_cu_starts: torch.Tensor | None = None,
-    checkpoint_every_n_tokens: int = 0,
     state_indices: torch.Tensor | None = None,
 ):
     """Triton GDN prefill replacing Hopper `delta_rule_prefill_dsl_sm90`."""
@@ -951,17 +831,14 @@ def sm120_delta_rule_prefill(
     n_seqs = int(cu_seqlens.shape[0]) - 1
     if n_seqs <= 0 or q.shape[0] == 0:
         return
-    if init_state is not None and init_state is not state:
-        state.copy_(init_state)
+    assert init_state is state and state_indices is not None, "SM120 GDN prefill updates the slot pool in place"
     hv = int(v.shape[1])
     hd = int(v.shape[2])
     BLOCK_V = 32
-    has_slots = state_indices is not None
-    slot_idx = state_indices if has_slots else cu_seqlens  # unused when HAS_SLOTS=False
     grid = (hd // BLOCK_V, hv, n_seqs)
     _gdn_prefill_recurrent_kernel[grid](
         q, k, v, alpha, beta, state, o,
-        cu_seqlens, slot_idx,
+        cu_seqlens, state_indices,
         q.stride(0), q.stride(1), q.stride(2),
         k.stride(0), k.stride(1), k.stride(2),
         v.stride(0), v.stride(1), v.stride(2),
@@ -970,7 +847,7 @@ def sm120_delta_rule_prefill(
         state.stride(0), state.stride(1), state.stride(2), state.stride(3),
         o.stride(0), o.stride(1), o.stride(2),
         scale=float(scale),
-        HD=hd, BLOCK_V=BLOCK_V, HAS_SLOTS=has_slots,
+        HD=hd, BLOCK_V=BLOCK_V,
         num_warps=4,
     )
 
@@ -981,22 +858,21 @@ def install_sm120_patches(device: torch.device | int = 0) -> bool:
     Returns True if SM120 patches were installed, False on native Hopper SM90.
     """
     global _SM120_PATCHED
-    if not is_sm120_or_non_hopper(device):
+    major, minor = torch.cuda.get_device_capability(device)
+    if major == 9:
         return False
     if _SM120_PATCHED:
         return True
 
-    major, minor = torch.cuda.get_device_capability(device)
     arch = f"sm_{major}{minor}a" if major >= 9 else f"sm_{major}{minor}"
     log.info("Installing SM%d%d (%s) kernel backend for zonos3-small-batch", major, minor, arch)
 
     # Separate CuTe JIT cache dir per arch so SM90 and SM120 artifacts never collide
-    import cutlass.cute as cute
     from zonos3.kernels import common
 
     sm_opts = f"--enable-tvm-ffi --gpu-arch {arch}"
     common.OPTIONS = sm_opts
-    base_cache = Path(os.environ.get("QUACK_CACHE_DIR") or (Path.home() / ".cache" / "zonos3" / "cute"))
+    base_cache = Path(os.environ["QUACK_CACHE_DIR"])  # set by zonos3.kernels.common on import
     if arch not in str(base_cache):
         import quack.cache as _qcache
 
@@ -1004,38 +880,23 @@ def install_sm120_patches(device: torch.device | int = 0) -> bool:
         os.environ["QUACK_CACHE_DIR"] = arch_cache
         _qcache.CACHE_DIR = arch_cache
 
-    def _compile_arch(kernel, *args, options: str | None = None):
-        common.compiles += 1
-        return cute.compile(kernel, *args, options=sm_opts if options is None else options)
+    common.compile = functools.partial(common.compile, options=sm_opts)  # its default is bound to the SM90 options
 
-    common.compile = _compile_arch
-
-    # 1. Replace linear.linear with cuBLASLt
     from zonos3.kernels import linear as linear_mod
 
     linear_mod.linear = sm120_linear
 
-    # 2. Replace attention.attention with Triton paged GQA FlashAttention
     from zonos3.kernels import attention as attn_mod
 
     attn_mod.attention = sm120_attention
 
-    # 3. Replace delta_rule_prefill_dsl_sm90 with Triton GDN prefill
     from zonos3.kernels import delta_rule as dr_mod
 
     dr_mod.delta_rule_prefill_dsl_sm90 = sm120_delta_rule_prefill
 
-    # 4. Replace router.route with exact CUDA-graph-safe PyTorch router
     from zonos3.kernels import router as router_mod
 
     router_mod.route = sm120_route
-
-    # 5. Replace nvfp4_moe_forward & nvfp4_moe_grouped_prefill with SM120 Triton NVFP4 MoE
-    from zonos3.kernels import nvfp4_moe as moe_mod
-    from zonos3.kernels import nvfp4_moe_prefill as moe_pre_mod
-
-    moe_mod.nvfp4_moe_forward = sm120_nvfp4_moe_forward
-    moe_pre_mod.nvfp4_moe_grouped_prefill = sm120_nvfp4_moe_forward
 
     _SM120_PATCHED = True
     return True

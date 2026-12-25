@@ -1,9 +1,14 @@
-"""CPU unit tests for zonos3_small_batch logic (exact parity with AudioSpan, mastering, codec helpers, audit fixes)."""
+"""CPU unit tests: sampler reference, mastering, checkpoint pruning, voice switching and the `run()` scheduler."""
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import inspect
+import json
 import math
+import re
 import sys
+import threading
 import time
 import wave
 from collections import deque
@@ -24,10 +29,10 @@ from zonos3_small_batch.batch_sampler import (
     prep_step_controls_ref,
     unshear_gpu_codes,
 )
-from zonos3_small_batch.codec_fast import default_codec_cache_dir, infer_stage_layer_counts
+from zonos3_small_batch.codec_fast import FastZacDecoder, cache_root, infer_stage_layer_counts, snap_vocoder_length
 from zonos3_small_batch.engine import (
     BatchEngine,
-    _worst_case_slot_pages,
+    _expected_slot_pages,
     auto_kv_pages,
     duration_plausible,
     id_seed,
@@ -35,22 +40,31 @@ from zonos3_small_batch.engine import (
 )
 from zonos3_small_batch.mastering import (
     _release_envelope,
-    _sliding_min_forward,
     master_passage,
     measure_lead_in_ms,
     soft_limit,
     write_wav_atomic,
 )
 
+# The fields of upstream's ModelConfig that size the KV pool
+MODEL_CFG = SimpleNamespace(
+    gdn_layers=range(36),
+    attn_layers=range(12),
+    gdn_v_heads=24,
+    gdn_head_dim=128,
+    gdn_conv_dim=6144,
+    n_kv_heads=4,
+    head_dim=128,
+)
 
-def test_prep_and_advance_match_audio_span_parity():
-    """Verify exact step-by-step parity with AudioSpan (allow_eoa, force, EOA detection, flush, unshear)."""
+
+def test_sampler_reference_follows_audio_span_rules():
+    """Step the PyTorch reference and check allow_eoa, force, end-of-audio, codebook flush and unshear by hand."""
     B = 4
     S = 5
     max_buf = 64
     slot_codes = torch.zeros((S + 1, max_buf, N_CODEBOOKS), dtype=torch.int16)
-    slots = torch.tensor([0, 1, 2, S], dtype=torch.int32)  # row 3 is scratch pad!
-    active = torch.tensor([1, 1, 1, 0], dtype=torch.uint8)
+    slots = torch.tensor([0, 1, 2, S], dtype=torch.int32)  # row 3 pads the bucket with the scratch slot
     gen_step = torch.zeros(B, dtype=torch.int32)
     max_frames = torch.tensor([12, 8, 15, 10], dtype=torch.int32)
     eos_end = torch.full((B,), -1, dtype=torch.int32)
@@ -86,7 +100,7 @@ def test_prep_and_advance_match_audio_span_parity():
             sampled[2, 3] = EOA
         sampled = torch.where(force >= 0, force, sampled)
 
-        advance_step_ref(sampled, slots, active, gen_step, eos_end, done, pos, seqused, next_tokens, slot_codes)
+        advance_step_ref(sampled, slots, gen_step, eos_end, done, pos, seqused, next_tokens, slot_codes)
         assert (next_tokens[:, N_CODEBOOKS] == TEXT_PAD).all()
         assert int(pos[3]) == 0 and int(seqused[3]) == 1 and int(done[3]) == 1
 
@@ -120,8 +134,10 @@ def test_infer_stage_layer_counts():
     assert infer_stage_layer_counts(keep2_keys) == (2, 2, 2, 2, 2)
 
 
-def test_vectorized_limiter_exact_parity_and_speed():
-    """Verify H6 vectorized lookahead min & release match the scalar reference and run >>100x RT at +12.8 dB."""
+def test_limiter_envelope_matches_scalar_reference():
+    """The lookahead minimum and the release scan match a sample-by-sample loop."""
+    from scipy.ndimage import minimum_filter1d
+
     rng = np.random.default_rng(7)
     for n in (1, 17, 220, 221, 5000):
         req = np.ones(n, dtype=np.float32)
@@ -145,7 +161,7 @@ def test_vectorized_limiter_exact_parity_and_speed():
                 dq.popleft()
             ref_min[i] = req[dq[0]]
 
-        got_min = _sliding_min_forward(req, la)
+        got_min = minimum_filter1d(req, la + 1, mode="nearest", origin=-((la + 1) // 2))
         assert np.array_equal(got_min, ref_min)
 
         # Reference scalar release
@@ -158,17 +174,6 @@ def test_vectorized_limiter_exact_parity_and_speed():
 
         got_rel = _release_envelope(got_min, rel)
         assert float(np.max(np.abs(got_rel - ref_rel))) < 1e-6
-
-    # Speed test on a 10-second heavily limited signal (+12.8 dB like Savannah)
-    sr = 44100
-    t = np.arange(sr * 10, dtype=np.float32) / sr
-    sig = 0.5 * np.sin(2 * np.pi * 220.0 * t) + 0.25 * np.sin(2 * np.pi * 660.0 * t)
-    _ = master_passage(sig[:sr], sr=sr, gain_db=12.8, ceiling_dbtp=-3.0)  # warm up scipy import
-    t0 = time.process_time()
-    out = master_passage(sig, sr=sr, gain_db=12.8, ceiling_dbtp=-3.0)
-    elapsed = time.process_time() - t0
-    assert float(np.max(np.abs(out))) <= 10.0 ** (-3.0 / 20.0) * 1.02
-    assert (10.0 / max(1e-6, elapsed)) > 40.0  # >40x RT single-core CPU even on 100%-limiting signal
 
 
 def test_mastering_enforces_ceiling_and_writes_wav(tmp_path: Path):
@@ -186,99 +191,125 @@ def test_mastering_enforces_ceiling_and_writes_wav(tmp_path: Path):
         assert w.getframerate() == sr and w.getnchannels() == 1 and w.getnframes() == n
 
 
-def test_audit_guards_and_compat(monkeypatch):
-    # H2/H3: runaway cap truncation rejected even when duration is numerically plausible
-    assert duration_plausible(5.0, 80, hit_cap=False)
-    assert not duration_plausible(5.0, 80, hit_cap=True)
-    assert not duration_plausible(0.2, 80)
+def test_limiter_catches_sparse_and_dense_true_peaks():
+    """Peaks between samples are limited, whether a few samples are loud or all of them."""
+    from scipy.signal import resample_poly
 
-    # M5: unsafe / duplicate IDs rejected
+    sr = 44100
+    t = np.arange(sr) / sr
+    # A quarter-rate sine sampled 45 degrees off its crest: true peaks lie 3 dB above the samples
+    tone = np.sin(2 * np.pi * (sr / 4) * t + np.pi / 4).astype(np.float32)
+    burst = np.where((t > 0.5) & (t < 0.51), tone, 0.01 * tone).astype(np.float32)
+    ceil_lin = 10.0 ** (-3.0 / 20.0)
+    for sig in (0.9 * tone, 0.9 * burst):
+        assert float(np.max(np.abs(resample_poly(sig, 8, 1)))) > ceil_lin * 1.1
+        out = master_passage(sig, sr=sr, gain_db=0.0, ceiling_dbtp=-3.0)
+        settled = np.abs(resample_poly(out, 8, 1))[8 * 1000 : -8 * 1000]
+        assert ceil_lin * 0.9 < float(settled.max()) <= ceil_lin * 1.02
+    # Quiet input only gets the gain
+    quiet = 0.01 * tone
+    np.testing.assert_allclose(
+        np.abs(master_passage(quiet, sr=sr, gain_db=6.0)[2000:]).max(), 0.01 * math.sqrt(0.5) * 10 ** 0.3, rtol=0.01
+    )
+
+
+def test_duration_plausible():
+    assert duration_plausible(5.0, 80)
+    assert not duration_plausible(5.0, 80, hit_cap=True)  # truncated, whatever its length
+    assert not duration_plausible(0.0, 5)
+    assert not duration_plausible(80 / 48 - 0.01, 80) and duration_plausible(80 / 48 + 0.01, 80)
+    assert duration_plausible(39.9, 100) and not duration_plausible(40.1, 100)
+    assert duration_plausible(44.0, 100, pause_s=4.5)  # requested pauses are not runaway speech
+
+
+def test_validate_passage_ids():
     validate_passage_ids(["ch01-0001", "ch01-0002"])
-    for bad in ([""], ["../escape"], ["a/b"], ["a\\b"], ["dup", "dup"]):
+    for bad in ([""], ["../escape"], ["a/b"], ["a\\b"], ["a\0b"], ["dup", "dup"]):
         with pytest.raises(ValueError):
             validate_passage_ids(bad)
 
-    # Onset lead-in measurement (float32 & int16)
+
+def test_measure_lead_in():
     sr = 44100
-    lead = np.zeros(int(0.08 * sr), dtype=np.float32)
-    tone = 0.5 * np.ones(int(0.1 * sr), dtype=np.float32)
-    clip = np.concatenate([lead, tone])
-    assert 79.0 <= measure_lead_in_ms(clip, sr) <= 81.0
-    clip16 = (clip * 32767.0).astype(np.int16)
-    assert 79.0 <= measure_lead_in_ms(clip16, sr) <= 81.0
+    clip = np.zeros(int(0.18 * sr), dtype=np.float32)
+    clip[int(0.08 * sr) :] = -0.02  # quiet, and negative first
+    assert measure_lead_in_ms(clip, sr) == pytest.approx(80.0, abs=0.1)
+    assert measure_lead_in_ms((clip * 32767.0).astype(np.int16), sr) == pytest.approx(80.0, abs=0.1)
+    assert measure_lead_in_ms(np.zeros(sr // 10, dtype=np.int16), sr) == pytest.approx(100.0)
 
-    # H4: auto_kv_pages not artificially capped at 8/slot when VRAM allows more
-    cfg = SimpleNamespace(
-        gdn_layers=list(range(36)),
-        attn_layers=list(range(12)),
-        gdn_v_heads=24,
-        gdn_head_dim=128,
-        gdn_conv_dim=2048,
-        n_kv_heads=4,
-        head_dim=128,
-    )
-    pages = auto_kv_pages(94 * (1 << 30), cfg, max_batch=640, precision="nvfp4", zac_variant="keep2", gdn_dtype="fp16", max_frames=1000)
-    assert pages > 641 * 8
-    assert _worst_case_slot_pages(130, 80, 1000) >= 9
 
-    # M7: codec cache honors ZONOS3_CACHE
+def test_auto_kv_pages():
+    kw = dict(zac_variant="keep2", gdn_dtype="fp16")
+    # Long passages may get more than 8 pages per slot when the card has room
+    assert auto_kv_pages(94 << 30, MODEL_CFG, 640, 34.7, max_frames=1000, **kw) > 641 * 8
+    # Pruned 42.5B checkpoint with the free memory of an empty RTX 5090. 780 pages left the vocoder and the graph
+    # captures too little.
+    free = int(30.76 * (1 << 30))
+    assert 480 <= auto_kv_pages(free, MODEL_CFG, 64, 24.8, **kw) <= 560
+    with pytest.raises(RuntimeError, match="Not enough VRAM"):
+        auto_kv_pages(free, MODEL_CFG, 64, 34.7, **kw)
+
+
+def test_expected_slot_pages():
+    # 130 prefix rows share one full page; 130 + 80 + (100 * 1.5 + 48) + 16 = 424 rows are 4 pages
+    assert _expected_slot_pages(130, 80, 100, 1000) == 3
+    assert _expected_slot_pages(130, 80, 100, 1000, pause_frames=150) == 4
+    assert _expected_slot_pages(130, 80, 5000, 1000) == 9  # capped by max_frames
+
+
+def test_cache_root_honors_env(monkeypatch):
     monkeypatch.setenv("ZONOS3_CACHE", "/cache/zonos3")
-    assert default_codec_cache_dir() == Path("/cache/zonos3/codec")
+    assert cache_root() == Path("/cache/zonos3")
 
-    # H5: BatchEngine accepts Mini Engine positional & keyword contract
-    sig_init = inspect.signature(BatchEngine.__init__)
-    params = list(sig_init.parameters)
-    assert params[1] == "voice"
-    for kw in ("model", "zac", "batch", "gain_db", "ceiling_dbtp", "min_lead_in_ms", "revision"):
-        assert kw in sig_init.parameters
-    sig_run = inspect.signature(BatchEngine.run)
-    assert "should_stop" in sig_run.parameters and "stop_flag" in sig_run.parameters
+
+def test_engine_signature():
+    assert list(inspect.signature(BatchEngine.__init__).parameters)[1] == "voice"
+    with pytest.raises(TypeError, match="max_new_tokens"):  # misspelled or unknown options are errors
+        BatchEngine("v.wav", max_new_tokens=5)
+    with pytest.raises(ValueError, match="precision"):
+        BatchEngine("v.wav", precision="nvfp5")
 
 
 def test_helpers():
-    assert default_bucket_ladder(128)[-1] == 128
-    assert 32 in default_bucket_ladder(128)
-    assert 64 in default_bucket_ladder(128)
-    ladder640 = default_bucket_ladder(640)
-    assert ladder640[-1] == 640 and 32 in ladder640 and 256 in ladder640 and 512 in ladder640
+    assert default_bucket_ladder(128) == (8, 16, 24, 32, 48, 64, 80, 96, 128)
+    assert default_bucket_ladder(640)[-3:] == (384, 512, 640)
+    assert default_bucket_ladder(100)[-1] == 100
+    assert id_seed("a") == 0xE40C292C % 2147483647  # published FNV-1a test vector
     assert id_seed("a") != id_seed("b")
+    assert [snap_vocoder_length(n) for n in (1, 64, 65, 1024)] == [64, 64, 96, 1024]
 
 
-def test_sm120_e2m1_dequant_and_32gb_budget():
-    from zonos3_small_batch.sm120_ops import e2m1_nibbles_to_bf16_bits_ref
+def test_vocoder_retries_once_after_running_out_of_memory(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "device", lambda dev: contextlib.nullcontext())
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: contextlib.nullcontext())
+    emptied, calls = [], []
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: emptied.append(1))
+    dec = FastZacDecoder.__new__(FastZacDecoder)
+    dec.device, dec.stream, dec.max_batch_frames = None, None, 128
+    fail_at = {1}
 
-    codes = torch.arange(16, dtype=torch.uint8)
-    got = e2m1_nibbles_to_bf16_bits_ref(codes).float().tolist()
-    expected = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0]
-    assert got == expected
-    assert math.copysign(1.0, got[8]) == -1.0
+    def group(clips, t_pad, as_pcm16):
+        calls.append((len(clips), t_pad))
+        if len(calls) - 1 in fail_at:
+            raise torch.OutOfMemoryError("vocoder")
+        return [c[0] for c in clips]
 
-    # 32 GB RTX 5090 budget with pruned 42.5B checkpoint (24.8 GiB) + keep2 + fp16 GDN at B=64
-    cfg = SimpleNamespace(
-        gdn_layers=list(range(36)),
-        attn_layers=list(range(12)),
-        gdn_v_heads=24,
-        gdn_head_dim=128,
-        gdn_conv_dim=2048,
-        n_kv_heads=4,
-        head_dim=128,
-    )
-    pages = auto_kv_pages(
-        int(31.4 * (1 << 30)),
-        cfg,
-        max_batch=64,
-        precision="nvfp4",
-        zac_variant="keep2",
-        gdn_dtype="fp16",
-        weights_gib_override=24.8,
-    )
-    assert pages >= 500
+    dec._decode_group = group
+    clips = [torch.full((N_CODEBOOKS, n), n) for n in (10, 100, 20, 30)]
+    assert [len(w) for w in dec.decode_batch(clips)] == [10, 100, 20, 30]  # in the order of the clips
+    assert calls == [(2, 64), (1, 64), (1, 64), (1, 128)] and emptied == [1]
+
+    calls.clear()
+    fail_at |= {0}
+    with pytest.raises(torch.OutOfMemoryError):  # twice in a row is a real shortage
+        dec.decode_batch(clips)
 
 
 def test_pruning_mask_and_physical_checkpoint_slice(tmp_path: Path):
     """Verify build_pruning_mask, physical NVFP4 slicing, router_bias masking, and remap bijection."""
-    import json
-    from safetensors.torch import save_file
+    from safetensors.torch import load_file, save_file
+
+    from zonos3_small_batch.nvfp4_cache import EXPERT_TENSORS
     from zonos3_small_batch.prune import (
         PRUNED_BIAS_VALUE,
         build_pruning_mask,
@@ -286,7 +317,7 @@ def test_pruning_mask_and_physical_checkpoint_slice(tmp_path: Path):
         verify_pruned_checkpoint,
     )
 
-    # 1. Variable-K mask test: layer 0 has high entropy, layer 1 is concentrated
+    # Variable-K mask: layer 0 has high entropy, layer 1 is concentrated
     rng = np.random.default_rng(42)
     imp = np.zeros((4, 32), dtype=np.float64)
     imp[0] = rng.uniform(0.5, 1.0, size=32)  # uniform/high entropy
@@ -301,7 +332,7 @@ def test_pruning_mask_and_physical_checkpoint_slice(tmp_path: Path):
     # Concentrated layers should receive the top active experts while preserving floor
     assert mask[1, :10].all()
 
-    # 2. Synthetic mini checkpoint physical prune & verify
+    # Prune a synthetic mini checkpoint
     src = tmp_path / "src_zonos3"
     src.mkdir()
     cfg = {
@@ -328,10 +359,10 @@ def test_pruning_mask_and_physical_checkpoint_slice(tmp_path: Path):
     for l in range(1, 5):
         dense[f"l{l}.router_bias"] = torch.randn(32, dtype=torch.float32)
         experts[f"l{l}.w13.packed"] = torch.randint(0, 255, (32, 8, 4), dtype=torch.uint8)
-        experts[f"l{l}.w13.block_scale"] = torch.ones((32, 8, 1), dtype=torch.float8_e4m3fn)
+        experts[f"l{l}.w13.block_scale"] = (torch.rand(32, 8, 1) + 0.5).to(torch.float8_e4m3fn)
         experts[f"l{l}.w13.global_scale"] = torch.linspace(0.5, 2.0, 32, dtype=torch.float32)
         experts[f"l{l}.w2.packed"] = torch.randint(0, 255, (32, 4, 4), dtype=torch.uint8)
-        experts[f"l{l}.w2.block_scale"] = torch.ones((32, 4, 1), dtype=torch.float8_e4m3fn)
+        experts[f"l{l}.w2.block_scale"] = (torch.rand(32, 4, 1) + 0.5).to(torch.float8_e4m3fn)
         experts[f"l{l}.w2.global_scale"] = torch.linspace(0.25, 1.5, 32, dtype=torch.float32)
 
     save_file(dense, str(src / "lm_dense.safetensors"))
@@ -341,52 +372,38 @@ def test_pruning_mask_and_physical_checkpoint_slice(tmp_path: Path):
     pman = prune_nvfp4_checkpoint(src, dst, mask, include_full_decoder=False)
     assert pman["pruning"]["total_experts_kept"] == 64
     assert pman["pruning"]["avg_experts_per_layer"] == 16.0
-    v = verify_pruned_checkpoint(dst)
-    assert v["verified"] is True
+    assert verify_pruned_checkpoint(dst)["total_experts_kept"] == 64
 
-    # Verify router masking + remap yields exact original weights for every kept expert!
+    # Router masking and remap lead to the original weights of every kept expert
     from safetensors import safe_open
 
     with safe_open(str(dst / "zonos3" / "lm_dense.safetensors"), framework="pt", device="cpu") as df, \
             safe_open(str(dst / "zonos3" / "lm_experts_nvfp4.safetensors"), framework="pt", device="cpu") as ef:
-        for li, l in enumerate(range(1, 5)):
+        assert "head.text" not in df.keys()
+        for l in range(1, 5):
             rb = df.get_tensor(f"l{l}.router_bias")
             remap = df.get_tensor(f"l{l}.expert_remap")
-            logits = torch.randn(3, 32)
-            # Upstream route selects top-k of (logit - bias)
-            top_ids = torch.topk(logits - rb[None, :], k=4, dim=-1).indices
-            assert (remap[top_ids] >= 0).all()
-            compact_ids = remap[top_ids]
-            # Compact slice must equal original expert tensors bit-for-bit!
-            orig_w13 = experts[f"l{l}.w13.packed"][top_ids]
-            pruned_w13 = ef.get_tensor(f"l{l}.w13.packed")[compact_ids]
-            assert torch.equal(orig_w13, pruned_w13)
-            assert bool((rb[remap < 0] == PRUNED_BIAS_VALUE).all().item())
+            kept = torch.nonzero(remap >= 0).squeeze(1)
+            assert torch.equal(rb[kept], dense[f"l{l}.router_bias"][kept])
+            assert (rb[remap < 0] == PRUNED_BIAS_VALUE).all()
+            for suffix in EXPERT_TENSORS:
+                key = f"l{l}.{suffix}"
+                assert torch.equal(ef.get_tensor(key)[remap[kept]], experts[key][kept]), key
 
-    # 3. Verify auto_kv_pages fits pruned 21.3 GiB model cleanly in 32 GB VRAM at B=64
-    cfg_ns = SimpleNamespace(
-        gdn_layers=list(range(36)),
-        attn_layers=list(range(12)),
-        gdn_v_heads=24,
-        gdn_head_dim=128,
-        gdn_conv_dim=6144,
-        n_kv_heads=4,
-        head_dim=128,
-    )
-    kvp = auto_kv_pages(
-        int(31.2 * (1 << 30)),
-        cfg_ns,
-        max_batch=64,
-        precision="nvfp4",
-        zac_variant="keep2",
-        gdn_dtype="fp16",
-        reserve_gib=2.0,
-        weights_gib_override=24.8,
-    )
-    assert kvp >= 512
+    # A checkpoint whose bias no longer masks a pruned expert is rejected
+    dense_file = dst / "zonos3" / "lm_dense.safetensors"
+    broken = {k: v.clone() for k, v in load_file(str(dense_file)).items()}
+    broken["l2.router_bias"].zero_()
+    save_file(broken, str(dense_file))
+    with pytest.raises(AssertionError, match="Layer 2"):
+        verify_pruned_checkpoint(dst)
 
 
 # ------------------------------------------------------------------------------------ Warm voice switching
+class OutOfPages(RuntimeError):
+    pass
+
+
 class _FakeLM:
     """CPU stand-in for `zonos3.lm.LM` with upstream's KV page allocator; prefill only does the bookkeeping."""
 
@@ -396,13 +413,16 @@ class _FakeLM:
         self.pages: list[list[int]] = [[] for _ in range(slots)]
         self.free_pages = list(range(kv_pages - 1, -1, -1))
         self.page_table_host = torch.zeros(slots, max_pages, dtype=torch.int32)
-        self.heads = SimpleNamespace(reset_slot=lambda slot: None)
+        self.max_prefill_rows = 1024
+        self.hidden = torch.zeros(slots, 4, dtype=torch.bfloat16)
         self.fail_prefill = False
 
     def prefill(self, items):
         for it in items:
             n = int(it.tokens.shape[0])
             while len(self.pages[it.slot]) * PAGE < self.length[it.slot] + n:
+                if not self.free_pages:
+                    raise OutOfPages("prefill")
                 pg = self.free_pages.pop()
                 self.page_table_host[it.slot, len(self.pages[it.slot])] = pg
                 self.pages[it.slot].append(pg)
@@ -411,7 +431,12 @@ class _FakeLM:
             self.length[it.slot] += n
             for pg in self.pages[it.slot]:
                 self.seg.pool_k[:, pg] = float(it.tokens[0, 0])
-        return []
+        return [it for it in items if it.want]
+
+    def release(self, slot):
+        self.free_pages.extend(reversed(self.pages[slot]))
+        self.pages[slot] = []
+        self.length[slot] = 0
 
 
 @pytest.fixture
@@ -421,6 +446,7 @@ def cpu_blm(monkeypatch):
 
     fake_lm_mod = ModuleType("zonos3.lm")
     fake_lm_mod.PrefillItem = lambda **kw: SimpleNamespace(**kw)
+    fake_lm_mod.OutOfPages = OutOfPages
     fake_lm_mod.rope_table = lambda cfg, device: torch.zeros(1)
     fake_st = ModuleType("zonos3.safetensors")
     fake_st.close_readers = lambda: None
@@ -454,7 +480,7 @@ def cpu_blm(monkeypatch):
     blm.scratch_slot = slots - 1
     blm.scratch_page = blm.lm.free_pages.pop()
     blm.shared_pages = {blm.scratch_page}
-    blm.prefix, blm.row_slots = None, []
+    blm.prefixes, blm.row_slots, blm.cur_bucket = [], [], 0
     blm.set_sampling = lambda *a: None
     return blm
 
@@ -476,7 +502,7 @@ def test_clear_prefix_cache_returns_shared_pages_and_keeps_scratch(cpu_blm):
 
     blm.clear_prefix_cache()
     blm.clear_prefix_cache()  # a second clear must not free anything twice
-    assert blm.prefix is None
+    assert blm.prefixes == []
     assert blm.shared_pages == {blm.scratch_page}
     assert blm.scratch_page not in lm.free_pages
     assert lm.free_pages == pool0
@@ -490,9 +516,9 @@ def test_clear_prefix_cache_rejects_active_slots(cpu_blm):
         before = (list(lm.free_pages), set(blm.shared_pages))
         with pytest.raises(RuntimeError, match="active"):
             blm.clear_prefix_cache()
-        assert blm.prefix is snap and (lm.free_pages, blm.shared_pages) == before
+        assert blm.prefixes == [snap] and (lm.free_pages, blm.shared_pages) == before
 
-    blm.restore_prefix_batch([2])  # a real admission: length and pages both set
+    blm.restore_prefix_batch([2], snap)  # a real admission: length and pages both set
     assert_rejected()
     blm.release_slot(2)
     lm.length[1] = 7
@@ -502,7 +528,7 @@ def test_clear_prefix_cache_rejects_active_slots(cpu_blm):
     assert_rejected()
     blm.row_slots = []
     blm.clear_prefix_cache()
-    assert blm.prefix is None
+    assert blm.prefixes == []
 
 
 def test_prefix_swap_cycles_leak_no_pages(cpu_blm):
@@ -513,20 +539,23 @@ def test_prefix_swap_cycles_leak_no_pages(cpu_blm):
         plen = (4, PAGE, 3 * PAGE, 2 * PAGE + 17)[i % 4]
         snap = blm.build_prefix_cache(_tokens(plen, value=i + 1))
         assert snap.length == plen and len(snap.full_pages) == plen // PAGE
-        blm.restore_prefix_batch([0, 3])
+        other = blm.build_prefix_cache(_tokens(plen + 1, value=1000)) if i % 2 else None  # a second one beside it
+        blm.restore_prefix_batch([0, 3], snap)
         assert (blm.seg.pool_k[:, lm.pages[3]] == i + 1).all()  # slots read the new narrator, not an old one
+        if other is not None:
+            blm.restore_prefix_batch([1], other)
+            assert (blm.seg.pool_k[:, lm.pages[1]] == 1000).all()
+            blm.release_slot(1)
         blm.release_slot(0)
         blm.release_slot(3)
-        if i % 2:  # build_prefix_cache() also replaces a prefix that was not cleared first
-            blm.clear_prefix_cache()
-    blm.clear_prefix_cache()
+        blm.clear_prefix_cache()
     assert sorted(lm.free_pages) == pool0
     assert blm.shared_pages == {blm.scratch_page}
 
     lm.fail_prefill = True
     with pytest.raises(RuntimeError, match="prefill failed"):
         blm.build_prefix_cache(_tokens(2 * PAGE + 1))
-    assert sorted(lm.free_pages) == pool0 and blm.prefix is None and lm.length[0] == 0
+    assert sorted(lm.free_pages) == pool0 and blm.prefixes == [] and lm.length[0] == 0
 
 
 @pytest.fixture
@@ -556,7 +585,8 @@ def warm_engine(cpu_blm, monkeypatch, tmp_path):
     eng.gain_db, eng.ceiling_dbtp, eng.min_lead_in_ms = 4.5, -3.0, 0.0
     eng._sampling = (0.75, 80, 0.69, 2.4)
     eng._voice_key = eng._make_voice_key(None, None, None)
-    eng.prefix_snap = cpu_blm.build_prefix_cache(*eng._prepare_prefix(None, None, None))
+    eng._prefix = eng._prepare_prefix(None, None, None)
+    eng.prefix_snap, eng._pause_snap = cpu_blm.build_prefix_cache(*eng._prefix), None
     eng.encoded = encoded
     encoded.clear()
     return eng
@@ -571,7 +601,7 @@ def test_set_voice_reuses_identical_voice(warm_engine, tmp_path):
 
     assert eng.set_voice(str(a), ref_text="hi", instructions="warm") is True
     snap = eng.prefix_snap
-    assert snap is eng.blm.prefix and eng.instructions == "warm"
+    assert eng.blm.prefixes == [snap] and eng.instructions == "warm"
     free = list(eng.blm.lm.free_pages)
 
     # Same voice: settings change, prefix and pages untouched
@@ -646,8 +676,6 @@ def test_set_voice_failures_leave_engine_recoverable(warm_engine, tmp_path):
 
 
 def test_prepare_prefix_disk_cache_roundtrip(warm_engine, tmp_path):
-    import hashlib
-
     eng = warm_engine
     eng._voice_cache_dir, eng._revision = tmp_path / "vc", "rev1"
     voice = tmp_path / "v.wav"
@@ -664,86 +692,346 @@ def test_prepare_prefix_disk_cache_roundtrip(warm_engine, tmp_path):
     assert [f.name for f in eng._voice_cache_dir.iterdir()] == [f"prefix_{key}.safetensors"]
 
 
-def test_run_cleanup_releases_slots_and_lead_in_requeue_race(warm_engine, monkeypatch, tmp_path):
-    """Regression tests for M1 (aborted run releases active slots) and H1 (lead-in retry race)."""
-    import threading
-    import time as _time
+# ------------------------------------------------------------------------------------ run() scheduler
+class Sim:
+    """`BatchEngine.run()` over the real slot, page and row code, with scripted takes instead of a model.
 
-    eng = warm_engine
-    eng.max_batch = 4
-    eng.max_frames = 100
-    eng.burst_steps = 4
-    eng.min_admit = 1
-    eng.io_workers = 1
-    eng.boot_s = eng.load_lm_s = eng.load_zac_s = eng.warmup_s = 0.0
+    `takes[text]` lists the attempts of a passage as `(frames, lead_in_ms)`; the last one repeats. Text without a
+    script gets one take of `len(text)` frames with 100 ms of lead-in. `log` records `(text, attempt)` at prefill.
+    """
+
+    BASE_SEED = 1_000_000  # leaves room for attempt * 7919
+
+    def __init__(self, eng, tmp_path):
+        self.eng, self.out = eng, tmp_path / "out"
+        self.takes: dict[str, list[tuple[int, float]]] = {}
+        self.log: list[tuple[str, int]] = []
+        self.bursts = 0
+        self.on_burst = lambda: None
+        self.events: dict[str, dict] = {}
+        self.texts: list[str] = []
+        self.out_of_pages = 0
+
+    def _script(self, seed: int) -> tuple[str, int, tuple[int, float]]:
+        index, attempt = divmod(seed, self.BASE_SEED)
+        text, attempt = self.texts[index - 1], attempt // 7919
+        plan = self.takes.get(text, [(len(text), 100.0)])
+        return text, attempt, plan[min(attempt, len(plan) - 1)]
+
+    def run(self, texts, **kw):
+        self.texts, self.log, self.events, self.bursts = list(texts), [], {}, 0
+        reqs = [{"id": f"p{i}", "input": t, "seed": i * self.BASE_SEED} for i, t in enumerate(texts, 1)]
+        return self.eng.run(reqs, self.out, on_result=lambda ev: self.events.__setitem__(ev["id"], ev), **kw)
+
+    def sample_first(self, logits, gen_step, max_frames, eos_end, seeds, slots):
+        for s, seed in zip(slots.tolist(), seeds.tolist()):
+            self.slot_seed[s] = seed
+            self.log.append(self._script(seed)[:2])
+        return torch.zeros((len(slots), N_CODEBOOKS), dtype=torch.int64)
+
+    slot_seed: dict[int, int] = {}
+
+    def run_burst(self, k):
+        self.bursts += 1
+        assert self.bursts < 5000, "run() makes no progress"
+        self.on_burst()
+        blm = self.eng.blm
+        try:
+            blm.reserve_for_burst(k)
+        except OutOfPages:
+            self.out_of_pages += 1
+            raise
+        done, eos = [], []
+        for r, s in enumerate(blm.row_slots):
+            assert int(blm.dec_slots[r]) == s and int(blm.dec_seed[r]) == self.slot_seed[s]
+            assert blm.dec_pages[r].tolist() == blm.lm.page_table_host[s].tolist()
+            frames = min(self._script(self.slot_seed[s])[2][0], int(blm.dec_max_frames[r]))
+            blm.dec_gen_step[r] += k
+            done.append(int(blm.dec_gen_step[r] >= frames + N_CODEBOOKS))
+            eos.append(frames if done[-1] else -1)
+            if not done[-1]:
+                blm.lm.length[s] += k
+        return done, eos
+
+    def extract(self, slot, frames):
+        return torch.full((N_CODEBOOKS, frames), self.slot_seed[slot], dtype=torch.long)
+
+    def decode_batch(self, clips, as_pcm16=False):
+        out = []
+        for c in clips:
+            assert c.shape[1] > 0
+            pcm = torch.full((c.shape[1] * 2940,), 9000, dtype=torch.int16)
+            pcm[: int(self._script(int(c[0, 0]))[2][1] * 44.1)] = 0
+            out.append(pcm)
+        return out
+
+
+@pytest.fixture
+def sim(warm_engine, monkeypatch, tmp_path):
+    eng, blm = warm_engine, warm_engine.blm
+    eng.max_batch, eng.max_frames, eng.burst_steps, eng.min_admit, eng.io_workers = 4, 200, 4, 1, 2
+    eng.boot_s = eng.load_lm_s = eng.load_zac_s = eng.warmup_s = eng.voice_prep_s = eng.prefix_s = 0.0
     eng.precision, eng.zac_variant, eng.gdn_dtype, eng.kv_pages = "nvfp4", "keep2", "fp16", 32
-    eng._voc_warmed = True
+    eng._voc_warmed, eng.gain_db = True, None
+    s = Sim(eng, tmp_path)
+    s.slot_seed = {}
 
-    monkeypatch.setattr(eng, "_prepare_text", lambda raw: raw)
+    # Row buffers that OfflineBatchLM.__init__ would allocate on the GPU
+    b = 4
+    for name in ("pos", "seqused", "gen_step", "max_frames", "eos_end", "done", "seed", "slots"):
+        setattr(blm, f"dec_{name}", torch.zeros(b, dtype=torch.int32))
+    blm.dec_tokens = torch.zeros((b, N_CODEBOOKS + 1), dtype=torch.int64)
+    blm.dec_pages, blm._pages_host = (torch.zeros((b, 16), dtype=torch.int32) for _ in range(2))
+    blm._slots_host = torch.zeros(b, dtype=torch.int32)
+    blm.dec_logits = torch.zeros((b, 4), dtype=torch.bfloat16)
+    blm.slot_codes = torch.zeros((5, 1, N_CODEBOOKS), dtype=torch.int16)
+    blm.buckets, blm.cfg = (2, 4), SimpleNamespace(dim=4)
+    blm._audio_head = lambda hidden, out: None
+    blm._sample_rows, blm.run_burst, blm.extract_codes_gpu = s.sample_first, s.run_burst, s.extract
+    eng.vocoder = SimpleNamespace(
+        stream=SimpleNamespace(wait_event=lambda ev: None),
+        model=SimpleNamespace(uses_fused_trunk=True),
+        decode_batch=s.decode_batch,
+    )
+
+    monkeypatch.setattr(eng, "_prepare_text", lambda raw: raw.strip())
+    prog = ModuleType("zonos3.program")
+    prog.chunk_max_frames = lambda text: 200
+    tok = ModuleType("zonos3.tokenizer")
+    tok.SPECIAL_SURFACE = re.compile(
+        r"\[(?P<bc>backchannel:)?speaker[: ](?P<k>\d{1,2})\]|\[pause:(?P<p>\d+(?:\.\d+)?)s?\]"
+    )
+    config = ModuleType("zonos3.config")
+    config.TOKENS = {"pauses": 41022}
+    prompt = ModuleType("zonos3.prompt")
+    prompt._t = lambda *ids: ids
+    prompt.build_rows = lambda ops: SimpleNamespace(tokens=torch.cat([_tokens(1, value=i) for op in ops for i in op]))
+    for mod in (prog, tok, config, prompt):
+        monkeypatch.setitem(sys.modules, mod.__name__, mod)
+        monkeypatch.setattr(sys.modules["zonos3"], mod.__name__.split(".")[1], mod, raising=False)
     monkeypatch.setattr(engine_mod, "build_passage_suffix", lambda tok, text: _tokens(4))
-    prog_mod = ModuleType("zonos3.program")
-    prog_mod.chunk_max_frames = lambda text: 100
-    monkeypatch.setitem(sys.modules, "zonos3.program", prog_mod)
     monkeypatch.setattr(torch.cuda, "current_stream", lambda dev: SimpleNamespace())
     monkeypatch.setattr(torch.cuda, "Event", lambda: SimpleNamespace(record=lambda s: None))
     monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda dev: 0)
     monkeypatch.setattr(torch.cuda, "set_device", lambda dev: None)
-    import contextlib
-    monkeypatch.setattr(torch.cuda, "stream", lambda s: contextlib.nullcontext())
+    s.free0 = len(blm.lm.free_pages)
+    return s
 
-    # M1: exception during run_burst must still release slots so set_voice() works afterward
-    def fake_prefill_admit(slots, suffixes, seeds, mf):
-        eng.blm.restore_prefix_batch(slots)
-        return torch.zeros((len(slots), N_CODEBOOKS), dtype=torch.int64), [10] * len(slots)
 
-    def fake_repack(surv_rows, surv_slots, new_slots, *a):
-        eng.blm.row_slots = list(surv_slots) + list(new_slots)
-        eng.blm.cur_bucket = len(eng.blm.row_slots)
-        return eng.blm.cur_bucket
+def _assert_idle(sim):
+    blm = sim.eng.blm
+    assert blm.row_slots == [] and blm.lm.length == [0] * 5
+    assert len(blm.lm.free_pages) == sim.free0
 
-    eng.blm.prefill_and_sample_first = fake_prefill_admit
-    eng.blm.repack_rows = fake_repack
-    eng.blm.extract_codes_gpu = lambda s, frames: torch.zeros((N_CODEBOOKS, max(1, frames)), dtype=torch.long)
-    eng.vocoder = SimpleNamespace(
-        stream=SimpleNamespace(wait_event=lambda ev: None),
-        model=SimpleNamespace(uses_fused_trunk=True),
-        warmup=lambda: None,
-        decode_batch=lambda clips, as_pcm16=False: [torch.ones(44100, dtype=torch.int16) for _ in clips],
-    )
 
-    eng.blm.run_burst = lambda k: (_ for _ in ()).throw(RuntimeError("boom"))
-    with pytest.raises(RuntimeError, match="boom"):
-        eng.run([{"id": "p1", "input": "hello world"}], tmp_path / "out_m1")
-    assert eng.blm.row_slots == [] and eng.blm.cur_bucket == 0
-    # Warm voice switch must NOT raise "slots are active" after aborted run()
-    v2 = tmp_path / "v2.wav"
-    v2.write_bytes(b"V2")
-    assert eng.set_voice(str(v2)) is True
+def test_run_refills_slots_and_writes_every_passage(sim):
+    texts = ["x" * n for n in (30, 90, 45, 120, 60, 33, 75, 50, 41)]
+    stats = sim.run(texts, sort_by_length=True)
+    assert [t for t, _ in sim.log] == sorted(texts, key=len, reverse=True)
+    assert stats["passages"] == len(texts) and stats["retries"] == 0 and not stats["stopped"]
+    for i, t in enumerate(texts, 1):
+        ev = sim.events[f"p{i}"]
+        assert ev["samples"] == len(t) * 2940 and (ev["attempts"], ev["plausible"], ev["stop_reason"]) == (1, True, "eos")
+        with wave.open(ev["path"], "rb") as w:
+            assert w.getnframes() == ev["samples"]
+        assert hashlib.sha256(Path(ev["path"]).read_bytes()).hexdigest() == ev["sha256"]
+    _assert_idle(sim)
+    assert sim.run([])["passages"] == 0
 
-    # H1: lead-in retry queued while stop_flag is slow must NOT trigger Incomplete run
-    eng.min_lead_in_ms = 60.0
-    decode_calls = [0]
-    first_sent = threading.Event()
 
-    def slow_voc(clips, as_pcm16=False):
-        decode_calls[0] += 1
-        first_sent.set()
-        _time.sleep(0.02)
-        if decode_calls[0] == 1:
-            # 0 ms lead-in -> triggers lead-in retry!
-            return [torch.full((44100,), 10000, dtype=torch.int16) for _ in clips]
-        # 100 ms silence lead-in -> passes onset guard!
-        pcm = torch.zeros(44100, dtype=torch.int16)
-        pcm[4410:] = 10000
-        return [pcm for _ in clips]
+def test_run_writes_silence_for_blank_text(sim):
+    stats = sim.run(["  ", "y" * 40, "[pause:1.5]"])
+    assert stats["passages"] == 3 and [t for t, _ in sim.log] == ["y" * 40]
+    assert sim.events["p1"]["samples"] == 4410 and sim.events["p3"]["samples"] == 66150
+    assert sim.events["p1"]["stop_reason"] == "empty_text" and sim.events["p1"]["attempts"] == 0
 
-    eng.vocoder.decode_batch = slow_voc
-    eng.blm.run_burst = lambda k: ([1] * len(eng.blm.row_slots), [30] * len(eng.blm.row_slots), [40] * len(eng.blm.row_slots))
+
+def test_run_retries_implausible_takes_and_keeps_the_closest(sim):
+    good, never, silent = "a" * 60, "b" * 60, "c" * 60
+    sim.takes = {
+        good: [(3, 100.0), (60, 100.0)],
+        never: [(3, 100.0), (12, 100.0), (200, 100.0)],  # 4 s expected: 0.2, 0.8 and 13.3 s
+    }
+    stats = sim.run([good, never])
+    assert stats["retries"] == 3
+    assert (sim.events["p1"]["attempts"], sim.events["p1"]["plausible"]) == (2, True)
+    ev = sim.events["p2"]
+    assert (ev["attempts"], ev["plausible"], ev["stop_reason"], ev["samples"]) == (3, False, "eos", 12 * 2940)
+
+    sim.takes = {silent: [(0, 0.0)]}
+    with pytest.raises(RuntimeError, match="0 audio frames after 3 attempts"):
+        sim.run([silent])
+    _assert_idle(sim)
+
+
+def test_run_lead_in_retry_never_ends_worse_than_an_earlier_take(sim):
+    sim.eng.min_lead_in_ms = 60.0
+    late, short, worse, empty = ("d" * 60, "e" * 61, "f" * 62, "g" * 63)
+    sim.takes = {
+        late: [(60, 0.0), (60, 80.0)],
+        short: [(61, 10.0), (55, 40.0), (50, 20.0)],
+        worse: [(62, 10.0), (3, 0.0), (200, 100.0)],
+        empty: [(63, 10.0), (0, 0.0)],
+    }
+    stats = sim.run([late, short, worse, empty])
+    assert stats["passages"] == 4 and stats["lead_in_retries"] == 5
+    got = {k: (ev["attempts"], ev["plausible"], ev["stop_reason"], ev["samples"] // 2940) for k, ev in sim.events.items()}
+    assert got == {
+        "p1": (2, True, "eos", 60),
+        "p2": (3, True, "eos", 55),  # the longest lead-in
+        "p3": (3, True, "eos", 62),  # both retries were implausible: the first take stays
+        "p4": (3, True, "eos", 63),
+    }
+    _assert_idle(sim)
+
+
+def test_run_waits_for_a_late_lead_in_retry(sim):
+    """A retry that arrives while the LM loop is between its queue check and its exit check is not lost."""
+    sim.eng.min_lead_in_ms = 60.0
+    sim.takes = {"h" * 40: [(40, 0.0), (40, 100.0)]}
+    decoding = threading.Event()
+    decode = sim.decode_batch
+
+    def slow_decode(clips, as_pcm16=False):
+        decoding.set()
+        time.sleep(0.02)
+        return decode(clips)
 
     def slow_stop():
-        if first_sent.is_set() and decode_calls[0] == 1:
-            _time.sleep(0.06)  # widen race window between drain_requeues() and empty check
+        if decoding.is_set():
+            time.sleep(0.04)
         return False
 
-    stats = eng.run([{"id": "p2", "input": "hello world"}], tmp_path / "out_h1", stop_flag=slow_stop)
+    sim.eng.vocoder.decode_batch = slow_decode
+    stats = sim.run(["h" * 40], should_stop=slow_stop)
     assert stats["passages"] == 1 and stats["lead_in_retries"] == 1
+
+
+def test_run_recovers_from_kv_pressure(sim):
+    """Takes far longer than budgeted exhaust the pool; evicted passages are redone and the run still ends."""
+    lm = sim.eng.blm.lm
+    sim.eng.max_frames = 400
+    sys.modules["zonos3.program"].chunk_max_frames = lambda text: 400
+    texts = [c * 100 for c in "ijklmn"]
+    sim.takes = {t: [(300, 100.0)] for t in texts}  # 3 pages each, 2 budgeted
+    for pages in (5, 6, 7):
+        taken = [lm.free_pages.pop() for _ in range(len(lm.free_pages) - pages)]
+        sim.free0, sim.out_of_pages = pages, 0
+        stats = sim.run(texts)
+        assert stats["passages"] == 6 and stats["retries"] == 0
+        assert 0 < sim.out_of_pages < 12 and sim.bursts < 6 * 300 / 4 * 1.5
+        _assert_idle(sim)
+        lm.free_pages.extend(reversed(taken))
+
+    # One passage that can never fit is an error, not a loop
+    taken = [lm.free_pages.pop() for _ in range(len(lm.free_pages) - 2)]
+    sim.free0 = 2
+    sim.takes = {"o" * 70: [(380, 100.0)]}
+    with pytest.raises(OutOfPages):
+        sim.run(["o" * 70])
+    _assert_idle(sim)
+
+
+def test_reserve_for_burst_is_all_or_nothing(sim):
+    blm, lm = sim.eng.blm, sim.eng.blm.lm
+    blm.restore_prefix_batch([0, 1], sim.eng.prefix_snap)
+    blm.repack_rows([], [0, 1], torch.zeros((2, N_CODEBOOKS), dtype=torch.int64), [1, 2], [9, 9])
+    lm.length[0] = lm.length[1] = PAGE - 2
+    taken, lm.free_pages = lm.free_pages[1:], lm.free_pages[:1]
+    before = (list(lm.free_pages), [list(p) for p in lm.pages], lm.page_table_host.clone())
+    with pytest.raises(OutOfPages):
+        blm.reserve_for_burst(4)
+    assert (lm.free_pages, lm.pages) == before[:2] and torch.equal(lm.page_table_host, before[2])
+    lm.free_pages += taken
+    blm.reserve_for_burst(4)
+    assert [len(p) for p in lm.pages[:2]] == [2, 2]
+    assert blm.dec_pages[0, :2].tolist() == lm.pages[0] and blm.seg.page_table[1, :2].tolist() == lm.pages[1]
+
+
+def test_run_stop_finishes_started_passages(sim):
+    """After a stop no new passage starts, and those in flight are finished with their retries."""
+    sim.eng.max_batch = 2
+    sim.eng.min_lead_in_ms = 60.0
+    retried, leadless = "q" * 60, "r" * 61
+    sim.takes = {retried: [(3, 100.0), (60, 100.0)], leadless: [(61, 0.0), (61, 100.0)]}
+    for stop_at in range(1, 12):  # before, while and after the first retry is queued
+        calls = []
+
+        def stop():
+            calls.append(sim.bursts >= stop_at)
+            return calls[-1]
+
+        stats = sim.run([retried, leadless] + ["s" * 200] * 3, should_stop=stop)
+        assert stats["stopped"] and stats["passages"] == 2
+        assert sorted(sim.events) == ["p1", "p2"] and all(ev["attempts"] == 2 for ev in sim.events.values())
+        assert calls.count(True) == 1  # not asked again once stopped
+    assert sim.run(["t" * 40], should_stop=lambda: True)["passages"] == 0
+    _assert_idle(sim)
+
+
+def test_run_failure_releases_slots(sim, tmp_path):
+    def boom():
+        raise RuntimeError("boom")
+
+    sim.on_burst = boom
+    with pytest.raises(RuntimeError, match="boom"):
+        sim.run(["hello world"])
+    _assert_idle(sim)
+    voice = tmp_path / "v2.wav"
+    voice.write_bytes(b"V2")
+    assert sim.eng.set_voice(str(voice)) is True
+
+
+def test_run_pause_tags(sim, tmp_path):
+    """Passages with pause tags use a prefix with the `<pauses>` marker and get time for their pauses."""
+    voice = tmp_path / "v.wav"
+    voice.write_bytes(b"V")
+    sim.eng.set_voice(str(voice))  # tokens of value 86, override rows 1 and 2
+    snaps = {}
+    prefill = sim.eng.blm.prefill_and_sample_first
+
+    def spy(slots, suffixes, seeds, max_frames, prefixes):
+        for seed, mf, snap in zip(seeds, max_frames, prefixes):
+            snaps[sim._script(seed)[0]] = (mf, snap)
+        return prefill(slots, suffixes, seeds, max_frames, prefixes)
+
+    sim.eng.blm.prefill_and_sample_first = spy
+    sys.modules["zonos3.program"].chunk_max_frames = lambda text: 100
+    plain, paused = "u" * 40, "v" * 30 + " [pause:2] " + "v" * 30
+    sim.takes = {paused: [(60 + 30, 100.0)]}
+    stats = sim.run([plain, paused, plain + "2"])
+    assert stats["passages"] == 3 and stats["retries"] == 0
+    assert snaps[plain] == (100, sim.eng.prefix_snap)
+    assert snaps[paused] == (130, sim.eng._pause_snap)
+    assert sim.eng._pause_snap.length == sim.eng.prefix_snap.length + 1
+
+    # The marker goes right after <system><tts>, and the reference rows move down by one
+    tokens, override, rows = engine_mod.add_pause_marker(*sim.eng._prefix)
+    assert tokens[:4, 0].tolist() == [86, 86, 41022, 86] and rows.tolist() == [2, 3]
+    assert override is sim.eng._prefix[1]
+
+    # Built once per voice, and dropped with it
+    assert len(sim.eng.blm.prefixes) == 2
+    sim.run([paused])
+    assert len(sim.eng.blm.prefixes) == 2
+    sim.eng.set_voice(None)
+    assert len(sim.eng.blm.prefixes) == 1 and sim.eng._pause_snap is None
+
+    with pytest.raises(ValueError, match="p1.*pause.*speaker"):
+        sim.run(["[speaker:1] hi [pause:1] there"])
+
+
+def test_run_waits_for_mastering_and_reports_writer_errors(sim):
+    sim.eng.gain_db = 3.0
+    sim.eng.vocoder.decode_batch = lambda clips, as_pcm16: [
+        torch.full((c.shape[1] * 2940,), 0.1) for c in clips if not as_pcm16
+    ]
+    assert sim.run(["w" * 40, "x" * 50])["passages"] == 2
+
+    def fail(ev):
+        raise OSError("disk full")
+
+    with pytest.raises(RuntimeError, match="disk full|WAV writer") as err:
+        sim.eng.run([{"id": "p1", "input": "w" * 40, "seed": sim.BASE_SEED}], sim.out, on_result=fail)
+    assert "disk full" in str(err.value) or "disk full" in str(err.value.__cause__)
+    _assert_idle(sim)

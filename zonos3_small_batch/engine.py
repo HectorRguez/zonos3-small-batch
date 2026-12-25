@@ -1,7 +1,7 @@
 """Continuous-batching offline TTS engine and CLI for Zyphra/ZONOS3-Small.
 
-Matches the JSONL input/output contract, duration-plausibility retry logic, overlapped GPU vocoding,
-in-process audio mastering, and SIGTERM graceful drain of `zonos3-mini-batch` (Mini).
+Reads JSONL passages and writes one WAV per passage, with duration-plausibility retries, overlapped GPU vocoding,
+in-process audio mastering and a graceful drain on SIGTERM.
 """
 from __future__ import annotations
 
@@ -15,18 +15,17 @@ import logging
 import math
 import os
 import signal
-import sys
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Iterable, Sequence
 
 import numpy as np
 import torch
 
-from .batch_lm import OfflineBatchLM, default_bucket_ladder
-from .codec_fast import FastZacDecoder, default_codec_cache_dir
+from .batch_lm import PAGE, GpuPrefixSnapshot, OfflineBatchLM
+from .codec_fast import FastZacDecoder, cache_root
 from .mastering import (
     SAMPLE_RATE,
     master_passage,
@@ -41,6 +40,7 @@ log = logging.getLogger(__name__)
 _UNSET: Any = object()  # "argument omitted", where None is itself a meaningful value
 
 FRAME_RATE = 15.0
+MAX_RETRIES = 2  # extra takes per passage, for implausible durations and short lead-ins together
 TTS_ONLY_FILES = (
     "config.json",
     "tokenizer.json",
@@ -64,7 +64,7 @@ def resolve_tts_artifact(
     zac_variant: str = "full",
     revision: str | None = None,
 ) -> Path:
-    """Download ONLY the files needed for offline TTS (skips codec_encoder 2.0 GB & teacher 0.8 GB!)."""
+    """Download only the files needed for offline TTS (skips codec_encoder 2.0 GB & teacher 0.8 GB)."""
     local = Path(artifact).expanduser()
     if local.is_dir():
         return local
@@ -72,18 +72,21 @@ def resolve_tts_artifact(
 
     files = list(TTS_ONLY_FILES) + [EXPERT_FILES[precision]]
     if zac_variant in ("keep2", "keep2_plain"):
-        files.remove("codec_decoder.safetensors")  # don't even download 2.07 GB full_mr if using keep2!
+        files.remove("codec_decoder.safetensors")  # keep2 replaces the 2.07 GB full decoder
     allow = ["config.json"] + [f"zonos3/{f}" for f in files]
     return Path(snapshot_download(repo_id=str(artifact), revision=revision, allow_patterns=allow)) / "zonos3"
 
 
-def duration_plausible(seconds: float, spoken_chars: int, *, hit_cap: bool = False) -> bool:
-    """Check whether a synthesized take is plausible (rejects zero-length, cap-truncated, or absurd durations)."""
+def duration_plausible(seconds: float, spoken_chars: int, *, hit_cap: bool = False, pause_s: float = 0.0) -> bool:
+    """Check whether a synthesized take is plausible (rejects zero-length, cap-truncated, or absurd durations).
+
+    `pause_s` is the silence the text asks for with pause tags.
+    """
     if hit_cap or seconds <= 0.0:
         return False
     if spoken_chars >= 25:
         min_s = max(0.35, spoken_chars / 48.0)
-        max_s = max(16.0, spoken_chars / 2.5)
+        max_s = max(16.0, spoken_chars / 2.5) + pause_s
         if seconds < min_s or seconds > max_s:
             return False
     return True
@@ -101,7 +104,7 @@ def validate_passage_ids(ids: Sequence[str]) -> None:
 
 
 def id_seed(item_id: str) -> int:
-    """FNV-1a default seed matching cpp/zonos3-batch.cpp."""
+    """FNV-1a default seed, the same as `cpp/zonos3-batch.cpp` of the ZONOS3-Mini batch engine."""
     h = 2166136261
     for b in item_id.encode("utf-8"):
         h = ((h ^ b) * 16777619) & 0xFFFFFFFF
@@ -109,46 +112,36 @@ def id_seed(item_id: str) -> int:
 
 
 def _file_sha256(path: Path) -> str:
-    h = hashlib.sha256()
     with open(path, "rb") as f:
-        while True:
-            chunk = f.read(1 << 20)
-            if not chunk:
-                break
-            h.update(chunk)
-    return h.hexdigest()
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+@dataclass
+class Take:
+    """One synthesized attempt at a passage."""
+
+    codes: torch.Tensor | None  # [10, F] int64
+    stop_reason: str  # "eos", "length" or "empty_text"
+    plausible: bool
+    ready_event: torch.cuda.Event | None = None  # set once `codes` is safe to read from another stream
 
 
 @dataclass
 class PassageJob:
-    job_id: int
     id: str
-    raw_text: str
-    norm_text: str
     out_path: str
+    text: str  # normalized
     base_seed: int
-    suffix_tokens: torch.Tensor | None = None
-    max_frames: int = 1000
+    spoken_chars: int  # without speaker and pause tags
+    pause_s: float  # silence asked for with [pause:x] tags
+    suffix_tokens: torch.Tensor | None = None  # None: nothing to speak
+    max_frames: int = 0
+    prefix: GpuPrefixSnapshot | None = None
+    kv_pages: int = 0  # expected use, without the prefix's shared pages
+    started: bool = False
     attempt: int = 0
-    best_audio_s: float = 0.0
-    best_codes: torch.Tensor | None = None  # CPU [10, F] if fallback needed
-    best_stop_reason: str = "eos"
-    best_plausible: bool = False
-    best_lead_ms: float = -1.0
-    best_pcm: torch.Tensor | None = None  # CPU pcm fallback for lead-in retry
-    empty_text: bool = False
-
-
-@dataclass
-class VocoderWork:
-    job_id: int
-    id: str
-    out_path: str
-    codes_gpu: torch.Tensor  # [10, F] int64 on GPU (or CPU)
-    stop_reason: str = "eos"
-    attempts: int = 1
-    plausible: bool = True
-    ready_event: torch.cuda.Event | None = None
+    fallback: tuple[Take, float] | None = None  # best implausible take (codes on the CPU) and its duration error
+    voiced: tuple[Take, torch.Tensor, float] | None = None  # decoded take with the longest lead-in: (take, pcm, ms)
 
 
 def _read_audio_mono_f32(path: Path) -> tuple[torch.Tensor, int]:
@@ -156,11 +149,7 @@ def _read_audio_mono_f32(path: Path) -> tuple[torch.Tensor, int]:
     if path.suffix.lower() == ".wav":
         from zonos3.audio import read_wav
 
-        wave, sr = read_wav(str(path))
-        arr = torch.as_tensor(wave, dtype=torch.float32)
-        if arr.dim() == 2:
-            arr = arr.mean(0)
-        return arr, int(sr)
+        return read_wav(str(path))
     try:
         import soundfile as sf
 
@@ -187,9 +176,6 @@ def load_narrator_voice(
     from zonos3.engine import Voice
 
     p = Path(voice_arg)
-    if not p.is_file():
-        raise FileNotFoundError(f"Voice file not found: {voice_arg!r}")
-
     suffix = p.suffix.lower()
     if suffix == ".safetensors":
         v = Voice.load(p)
@@ -239,20 +225,17 @@ def compute_shared_prefix(
     tokenizer,
     voice,
     instructions: str | None,
-    pauses: bool,
     artifact: Path,
     cfg,
     device: torch.device,
     rope: torch.Tensor,
 ):
-    """Build shared narrator prefix tokens & refcomp override once, then immediately free `refcomp` VRAM."""
+    """Build the narrator prefix shared by all passages: its tokens and the refcomp override of its reference rows."""
     from zonos3 import prompt, safetensors
     from zonos3.config import SYSTEM, TOKENS, USER
     from zonos3.refcomp import refcomp_rows
 
     ops = [prompt._t(SYSTEM, TOKENS["tts"])]
-    if pauses:
-        ops.append(prompt._t(TOKENS["pauses"]))
     if voice is not None:
         prompt._references(tokenizer, ops, (voice,), x_tts=cfg.refcomp_x_tts)
     for t in prompt._instructions(instructions):
@@ -267,10 +250,19 @@ def compute_shared_prefix(
         with torch.inference_mode():
             override = refcomp_rows(rw, [(s.codes, s.x) for s in rows.ctx], cfg, device, rope=rope)
             override_rows = torch.cat([torch.arange(s.row, s.row + s.rows) for s in rows.ctx])
-        del rw
-        gc.collect()
-        torch.cuda.empty_cache()
     return rows.tokens, override, override_rows
+
+
+def add_pause_marker(
+    tokens: torch.Tensor, override: torch.Tensor | None, override_rows: torch.Tensor | None
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    """The narrator prefix in pause mode: upstream puts `<pauses>` right after `<system><tts>`."""
+    from zonos3 import prompt
+    from zonos3.config import TOKENS
+
+    marker = prompt.build_rows([prompt._t(TOKENS["pauses"])]).tokens
+    tokens = torch.cat([tokens[:2], marker.to(tokens), tokens[2:]])
+    return tokens, override, None if override_rows is None else override_rows + 1
 
 
 def build_passage_suffix(tokenizer, text: str) -> torch.Tensor:
@@ -287,23 +279,18 @@ def auto_kv_pages(
     free_bytes: int,
     cfg,
     max_batch: int,
+    weights_gib: float,
     *,
     precision: str = "nvfp4",
     zac_variant: str = "full",
     gdn_dtype: str = "fp32",
     max_frames: int = 1000,
     reserve_gib: float | None = None,
-    weights_gib_override: float | None = None,
 ) -> int:
     """Pick safe kv_pages fitting in free VRAM after weights, GDN states, codec, and workspaces."""
     gib = 1 << 30
     if reserve_gib is None:
-        reserve_gib = 1.2 if (free_bytes / gib) < 40.0 else 5.0
-    weights_gib = (
-        float(weights_gib_override)
-        if weights_gib_override is not None
-        else {"nvfp4": 34.7, "q8": 59.1}.get(precision, 35.0)
-    )
+        reserve_gib = 2.1 if (free_bytes / gib) < 40.0 else 5.0
     zac_gib = 0.45 if zac_variant in ("keep2", "keep2_plain") else 2.1
     n_gdn = len(cfg.gdn_layers)
     state_b = 2 if gdn_dtype in ("fp16", "bf16") else 4
@@ -318,54 +305,40 @@ def auto_kv_pages(
     # 1 page = 128 * 4 * 128 * 2(bf16) * 2(KV) * 12(attn) = 3.0 MiB
     page_bytes = len(cfg.attn_layers) * 128 * cfg.n_kv_heads * cfg.head_dim * 2 * 2
     pages = int((avail_gib * gib) // page_bytes)
-    # Allow enough pages per slot to cover prefix + suffix + max_frames without artificial 8-page ceiling
+    # Pages per slot: enough for prefix + suffix + max_frames
     max_pages_per_slot = max(8, math.ceil((max_frames + 512) / 128))
     return max(256, min(pages, (max_batch + 1) * max_pages_per_slot))
 
 
-def _worst_case_slot_pages(prefix_len: int, suffix_len: int, max_frames: int) -> int:
-    """Worst-case KV pages a slot can consume over its full lifetime (excluding shared full prefix pages)."""
-    shared_full_pages = prefix_len // 128
-    total_pages = math.ceil((prefix_len + suffix_len + max_frames + 16) / 128)
-    return max(2, total_pages - shared_full_pages)
+def _expected_slot_pages(
+    prefix_len: int, suffix_len: int, norm_chars: int, max_frames: int, pause_frames: int = 0
+) -> int:
+    """KV pages a passage is expected to use beyond the prefix's shared ones: ~1.5x its likely duration + 48 frames.
 
-
-def _expected_slot_pages(prefix_len: int, suffix_len: int, norm_chars: int, max_frames: int) -> int:
-    """Realistic KV page budget (~1.5x expected speech duration + 48-frame buffer) for continuous admission.
-
-    Prevents overly pessimistic worst-case caps from leaving half the batch idle on 32 GB GPUs;
-    rare runaway bursts are safely handled by the `OutOfPages` eviction-and-requeue backstop.
+    A take that runs longer can exceed this; `run()` then evicts and requeues passages on `OutOfPages`.
     """
-    shared_full_pages = prefix_len // 128
     # ~1.0 frame per spoken char (15 chars/s at 15 fps) * 1.5 headroom + 48 frames
-    est_frames = min(max_frames, max(64, int(norm_chars * 1.5) + 48))
-    total_pages = math.ceil((prefix_len + suffix_len + est_frames + 16) / 128)
-    return max(2, total_pages - shared_full_pages)
+    est_frames = min(max_frames, max(64, int(norm_chars * 1.5) + 48) + pause_frames)
+    total_pages = math.ceil((prefix_len + suffix_len + est_frames + 16) / PAGE)
+    return max(2, total_pages - prefix_len // PAGE)
 
 
 class BatchEngine:
-    """Offline continuous-batching audiobook engine for ZONOS3-Small.
-
-    Compatible with both native keyword configuration and `zonos3_batch.Engine` positional/alias arguments
-    (`Engine(voice, language=..., model=..., zac=..., gain_db=..., ceiling_dbtp=...)`).
-    """
+    """Offline continuous-batching audiobook engine for ZONOS3-Small."""
 
     def __init__(
         self,
         voice: str | None = None,
         *,
         artifact: str | Path = "Zyphra/ZONOS3-Small",
-        model: str | Path | None = None,
         revision: str | None = None,
         ref_text: str | None = None,
         instructions: str | None = None,
         language: str | None = None,
         precision: str = "nvfp4",
         zac_variant: str = "full",
-        zac: str | None = None,
         device: int = 0,
         max_batch: int = 128,
-        batch: int | None = None,
         kv_pages: int | None = None,
         max_prefill_rows: int = 8192,
         max_frames: int = 1000,
@@ -378,9 +351,7 @@ class BatchEngine:
         repetition_penalty: float = 2.4,
         gain_db: float | None = None,
         ceiling_dbtp: float | None = -3.0,
-        use_cute_glue: bool = True,
         moe_mode: str = "auto",
-        head_gemm_mode: str = "cublas",
         gdn_dtype: str = "fp16",
         nvfp4_cache_path: str | Path | None = None,
         voice_cache_dir: str | Path | None = None,
@@ -388,25 +359,12 @@ class BatchEngine:
         lazy_drain: bool = False,
         vocoder_batch_frames: int = 4096,
         io_workers: int = 8,
-        buckets: Sequence[int] | None = None,
-        **ignored_compat_kwargs,
     ):
         t0 = time.monotonic()
-        if model is not None and artifact == "Zyphra/ZONOS3-Small":
-            # Support `zonos3_batch.Engine(..., model=...)` callers (ignore .gguf paths meant for Mini)
-            m_str = str(model)
-            if m_str and not m_str.endswith(".gguf"):
-                artifact = model
-        if zac is not None:
-            z_str = str(zac)
-            if z_str.endswith(".gguf"):
-                zac_variant = "keep2" if "keep2" in Path(z_str).name.lower() else "full"
-            elif z_str:
-                zac_variant = z_str
-        if batch is not None:
-            max_batch = int(batch)
-        if ignored_compat_kwargs:
-            log.debug("Ignoring Mini-only Engine kwargs: %s", sorted(ignored_compat_kwargs))
+        if precision not in EXPERT_FILES:
+            raise ValueError(f"Unknown precision {precision!r}; use one of {sorted(EXPERT_FILES)}")
+        if max_batch < 1:
+            raise ValueError(f"max_batch must be at least 1, got {max_batch}")
 
         self.device = torch.device("cuda", device)
         torch.cuda.set_device(self.device)
@@ -421,7 +379,7 @@ class BatchEngine:
         self.max_batch = max_batch
         self.max_frames = max_frames
         self.burst_steps = max(1, burst_steps)
-        # Immediate continuous-batching refill (matching zonos3-mini-batch): refill as soon as ~1/8 slots free
+        # Refill as soon as 1/8 of the slots are free, clamped to 4..24
         self.min_admit = max(1, min_admit if min_admit is not None else min(24, max(4, max_batch // 8)))
         self.min_lead_in_ms = max(0.0, float(min_lead_in_ms))
         self.gain_db = gain_db
@@ -438,39 +396,29 @@ class BatchEngine:
         self.cfg = ModelConfig.from_params(meta["model"])
         self.tokenizer = SuperBPE.load(self.artifact / "tokenizer.json")
 
-        # 1. Load cached prefix (tokens + refcomp override) OR encode narrator voice once & cache (~380 KB!)
         t_v0 = time.monotonic()
         self._voice_cache_dir = Path(voice_cache_dir) if voice_cache_dir is not None else None
         self._revision = revision
         voice_key = self._make_voice_key(voice, ref_text, instructions)
-        prefix_tokens, prefix_ov, prefix_ov_rows = self._prepare_prefix(
-            voice, ref_text, instructions, content_sha=voice_key[0]
-        )
+        self._prefix = self._prepare_prefix(voice, ref_text, instructions, content_sha=voice_key[0])
         self.voice_prep_s = time.monotonic() - t_v0
 
-        # 2. Size KV pages from free VRAM and load OfflineBatchLM + FastZacDecoder
         free_b, _ = torch.cuda.mem_get_info(self.device)
         if free_b < 40 * (1 << 30):
             # Keep prefill & vocoder workspaces compact on 32 GB cards to maximize batch size & KV pages
             max_prefill_rows = min(max_prefill_rows, 1024)
             vocoder_batch_frames = min(vocoder_batch_frames, 768)
         if kv_pages is None:
-            w_gib = None
-            exp_f = self.artifact / EXPERT_FILES.get(precision, "")
-            den_f = self.artifact / "lm_dense.safetensors"
-            if exp_f.is_file() and den_f.is_file():
-                w_gib = (exp_f.stat().st_size + den_f.stat().st_size) / float(1 << 30)
-            reserve = 1.2 if (free_b / float(1 << 30)) < 40.0 else 5.0
+            files = [self.artifact / name for name in (EXPERT_FILES[precision], "lm_dense.safetensors")]
             kv_pages = auto_kv_pages(
                 free_b,
                 self.cfg,
                 max_batch,
+                sum(f.stat().st_size for f in files) / (1 << 30),
                 precision=precision,
                 zac_variant=zac_variant,
                 gdn_dtype=gdn_dtype,
                 max_frames=max_frames,
-                reserve_gib=reserve,
-                weights_gib_override=w_gib,
             )
         self.kv_pages = kv_pages
 
@@ -483,10 +431,7 @@ class BatchEngine:
             kv_pages=kv_pages,
             max_prefill_rows=max_prefill_rows,
             max_frames_cap=max_frames + 16,
-            buckets=buckets,
-            use_cute_glue=use_cute_glue,
             moe_mode=moe_mode,
-            head_gemm_mode=head_gemm_mode,
             gdn_dtype=gdn_dtype,
             nvfp4_cache_path=nvfp4_cache_path,
         )
@@ -499,21 +444,20 @@ class BatchEngine:
             self.artifact,
             variant=zac_variant,
             device=self.device,
-            cache_dir=codec_cache_dir or default_codec_cache_dir(),
+            cache_dir=codec_cache_dir,
             max_batch_frames=vocoder_batch_frames,
         )
         self.load_zac_s = time.monotonic() - t_zac0
 
-        # 3. Capture compact CUDA graph ladder upfront, then build GPU-HBM narrator prefix snapshot.
         t_w0 = time.monotonic()
-        self.blm.warmup_and_capture(lazy_drain=lazy_drain, warm_prefill=False)
+        self.blm.warmup_and_capture(lazy_drain=lazy_drain)
         self.warmup_s = time.monotonic() - t_w0
         self._voc_warmed = False
 
         t_p0 = time.monotonic()
-        self.prefix_snap = self.blm.build_prefix_cache(prefix_tokens, prefix_ov, prefix_ov_rows)
+        self.prefix_snap = self.blm.build_prefix_cache(*self._prefix)
+        self._pause_snap: GpuPrefixSnapshot | None = None  # built by the first run() with pause tags
         self._voice_key: tuple | None = voice_key
-        del prefix_tokens, prefix_ov, prefix_ov_rows
         self.prefix_s = time.monotonic() - t_p0
         self.boot_s = time.monotonic() - t0
 
@@ -563,9 +507,7 @@ class BatchEngine:
         if vcache_file is not None and vcache_file.is_file():
             with _zst.open(vcache_file) as f:
                 prefix_tokens = f.read("tokens")
-                prefix_ov = f.read("override").to(self.device) if "override" in f else None
-                prefix_ov_rows = f.read("override_rows") if "override_rows" in f else None
-            return prefix_tokens, prefix_ov, prefix_ov_rows
+                return prefix_tokens, f.read("override").to(self.device), f.read("override_rows")
 
         from zonos3.lm import rope_table
 
@@ -577,7 +519,7 @@ class BatchEngine:
             )
             tmp_rope = rope_table(self.cfg, self.device)
             prefix_tokens, prefix_ov, prefix_ov_rows = compute_shared_prefix(
-                self.tokenizer, voice_obj, instructions, False, self.artifact, self.cfg, self.device, tmp_rope
+                self.tokenizer, voice_obj, instructions, self.artifact, self.cfg, self.device, tmp_rope
             )
             del tmp_rope, voice_obj
         finally:
@@ -587,10 +529,11 @@ class BatchEngine:
         if vcache_file is not None:
             try:
                 vcache_file.parent.mkdir(parents=True, exist_ok=True)
-                to_w = {"tokens": prefix_tokens.cpu()}
-                if prefix_ov is not None and prefix_ov_rows is not None:
-                    to_w["override"] = prefix_ov.cpu()
-                    to_w["override_rows"] = prefix_ov_rows.cpu()
+                to_w = {
+                    "tokens": prefix_tokens.cpu(),
+                    "override": prefix_ov.cpu(),
+                    "override_rows": prefix_ov_rows.cpu(),
+                }
                 tmp = vcache_file.with_name(f"{vcache_file.name}.{os.getpid()}.{threading.get_ident()}.part")
                 _zst.write(tmp, to_w)
                 os.replace(tmp, vcache_file)
@@ -622,7 +565,8 @@ class BatchEngine:
 
         Returns True if the narrator prefix was rebuilt, False if the current one was reused. Raises
         `FileNotFoundError` (no such voice) or `RuntimeError` (slots still active) with the engine unchanged.
-        If encoding the new voice fails, the engine has no voice until a later `set_voice()` succeeds.
+        If encoding the new voice fails, the current one stays. If its GPU prefill fails, the engine has no voice
+        until a later `set_voice()` succeeds.
         """
         voice_key = self._make_voice_key(voice, ref_text, instructions)
         rebuild = voice_key != self._voice_key
@@ -636,9 +580,10 @@ class BatchEngine:
             self.voice_prep_s = time.monotonic() - t0
             self.blm.clear_prefix_cache()
             self._voice_key = None
-            self.prefix_snap = None  # also drops the old snapshot's GPU tensors
+            self.prefix_snap = self._pause_snap = None  # also drops the old snapshots' GPU tensors
             t0 = time.monotonic()
             self.prefix_snap = self.blm.build_prefix_cache(*prefix)
+            self._prefix = prefix
             self.prefix_s = time.monotonic() - t0
             self._voice_key = voice_key
             self.instructions = instructions
@@ -658,6 +603,12 @@ class BatchEngine:
             self._sampling = sampling
         return rebuild
 
+    def _pause_prefix(self) -> GpuPrefixSnapshot:
+        """The narrator prefix for passages with pause tags. Built on first use, while no slot is active."""
+        if self._pause_snap is None:
+            self._pause_snap = self.blm.build_prefix_cache(*add_pause_marker(*self._prefix))
+        return self._pause_snap
+
     def _prepare_text(self, raw: str) -> str:
         from zonos3 import prompt, tags, textnorm
 
@@ -668,37 +619,78 @@ class BatchEngine:
         t = prompt.drop_short_pauses(t)
         return prompt.drop_enclosing_quote(t)
 
+    def _prepare_jobs(self, requests: Iterable[dict], out_dir: Path) -> list[PassageJob]:
+        """Validate ids, normalize and tokenize every passage. Text with nothing to speak gets no `suffix_tokens`."""
+        from zonos3.program import chunk_max_frames
+        from zonos3.tokenizer import SPECIAL_SURFACE
+
+        reqs = list(requests)
+        validate_passage_ids([str(r["id"]) for r in reqs])
+        jobs: list[PassageJob] = []
+        for r in reqs:
+            pid, raw = str(r["id"]), str(r["input"])
+            text = self._prepare_text(raw)
+            marks = list(SPECIAL_SURFACE.finditer(text))
+            pause_s = sum(float(m["p"]) for m in marks if m["p"])
+            if pause_s and any(m["k"] and not m["bc"] for m in marks):
+                raise ValueError(f"Passage {pid!r} mixes [pause:x] and [speaker:k] tags; one passage can use only one")
+            spoken = SPECIAL_SURFACE.sub("", text).strip()
+            job = PassageJob(
+                id=pid,
+                out_path=str(out_dir / f"{pid}.wav"),
+                text=text,
+                base_seed=int(r["seed"]) % 2147483647 if r.get("seed") is not None else id_seed(pid),
+                spoken_chars=max(len(spoken), len(SPECIAL_SURFACE.sub("", raw).strip())),
+                pause_s=pause_s,
+            )
+            if spoken:
+                pause_frames = math.ceil(pause_s * FRAME_RATE)
+                job.suffix_tokens = build_passage_suffix(self.tokenizer, text)
+                job.max_frames = min(self.max_frames, chunk_max_frames(text) + pause_frames)
+                job.prefix = self._pause_prefix() if pause_s else self.prefix_snap
+                job.kv_pages = _expected_slot_pages(
+                    job.prefix.length, len(job.suffix_tokens), len(text), job.max_frames, pause_frames
+                )
+            jobs.append(job)
+        return jobs
+
     def run(
         self,
         requests: Iterable[dict],
         out_dir: str | Path,
         *,
         on_result: Callable[[dict], None] | None = None,
-        stop_flag: Callable[[], bool] | None = None,
         should_stop: Callable[[], bool] | None = None,
         sort_by_length: bool = False,
     ) -> dict:
+        """Synthesize `{id, input, seed?}` requests into `out_dir/<id>.wav` and return the run's statistics.
+
+        `on_result` gets one event per finished WAV, from a writer thread. Once `should_stop()` returns True no
+        further passage is started, and those already started are finished, retries included.
+        """
         if self.prefix_snap is None:
             raise RuntimeError("No narrator prefix: the last set_voice() failed; call set_voice() again before run()")
         out_path = Path(out_dir)
         out_path.mkdir(parents=True, exist_ok=True)
-        stop_cb = stop_flag or should_stop
 
         def _check_stop() -> bool:
-            if stop_cb is None:
+            if should_stop is None:
                 return False
             try:
-                return bool(stop_cb())
+                return bool(should_stop())
             except Exception as exc:
                 log.warning("stop callback raised (%s); ignoring and continuing", exc)
                 return False
+
+        # On a warm engine the previous run's cached blocks would leave a 32 GB card no room for this one
+        torch.cuda.empty_cache()
 
         # Start vocoder warmup: run synchronously on non-Hopper GPUs (PyTorch SDPA context manager mutates
         # global backend flags), or overlap on a background thread on Hopper where fused CuTe trunk is used.
         voc_warm_err: list[BaseException] = []
         voc_warm_thread: threading.Thread | None = None
         if not self._voc_warmed:
-            if not getattr(self.vocoder.model, "uses_fused_trunk", True):
+            if not self.vocoder.model.uses_fused_trunk:
                 self.vocoder.warmup()
                 self._voc_warmed = True
             else:
@@ -712,103 +704,61 @@ class BatchEngine:
                 voc_warm_thread = threading.Thread(target=_warm_voc, name="z3-voc-warm", daemon=True)
                 voc_warm_thread.start()
 
-        # 1. Validate IDs, normalize & tokenize passages on CPU
         t_norm0 = time.monotonic()
-        from zonos3.program import chunk_max_frames
-
-        req_list = list(requests)
-        validate_passage_ids([str(item["id"]) for item in req_list])
-
-        jobs: list[PassageJob] = []
-        for idx, item in enumerate(req_list):
-            pid = str(item["id"])
-            raw = str(item["input"])
-            norm = self._prepare_text(raw)
-            seed = int(item["seed"]) % 2147483647 if item.get("seed") is not None else id_seed(pid)
-            if not norm:
-                jobs.append(
-                    PassageJob(
-                        job_id=idx,
-                        id=pid,
-                        raw_text=raw,
-                        norm_text="",
-                        out_path=str(out_path / f"{pid}.wav"),
-                        base_seed=seed,
-                        empty_text=True,
-                    )
-                )
-                continue
-            suffix = build_passage_suffix(self.tokenizer, norm)
-            mf = min(self.max_frames, chunk_max_frames(norm))
-            jobs.append(
-                PassageJob(
-                    job_id=idx,
-                    id=pid,
-                    raw_text=raw,
-                    norm_text=norm,
-                    out_path=str(out_path / f"{pid}.wav"),
-                    base_seed=seed,
-                    suffix_tokens=suffix,
-                    max_frames=mf,
-                )
-            )
+        jobs = self._prepare_jobs(requests, out_path)
         norm_s = time.monotonic() - t_norm0
-        if not jobs:
-            return {
-                "done": True,
-                "stopped": False,
-                "passages": 0,
-                "audio_s": 0.0,
-                "synth_s": 0.0,
-                "boot_s": round(self.boot_s, 3),
-                "zac_wait_s": 0.0,
-                "sample_s": 0.0,
-                "synth_vcpus": os.cpu_count() or 1,
-                "vram_used_mib": round(torch.cuda.max_memory_allocated(self.device) / (1 << 20), 1),
-            }
 
-        # Handle empty/markup-only passages immediately as 0.1 s silence (prevents hallucinated speech)
         out_mtx = threading.Lock()
         total_audio_s = 0.0
         passages_written = 0
-        synth_indices: list[int] = []
-        for idx, pj in enumerate(jobs):
-            if pj.empty_text:
-                silence = np.zeros(int(round(SAMPLE_RATE * 0.1)), dtype=np.int16)
-                sha, nsamples = write_pcm16_wav_atomic(pj.out_path, silence, SAMPLE_RATE)
-                dur = nsamples / float(SAMPLE_RATE)
+
+        def finish_wav(job: PassageJob, take: Take, pcm_cpu: torch.Tensor, attempts: int) -> None:
+            nonlocal total_audio_s, passages_written
+            if pcm_cpu.numel() == 0:
+                raise RuntimeError(f"Empty waveform produced for passage id={job.id!r}")
+            if pcm_cpu.dtype == torch.int16:
+                sha, nsamples = write_pcm16_wav_atomic(job.out_path, pcm_cpu.numpy(), SAMPLE_RATE)
+            else:
+                arr = master_passage(soft_limit(pcm_cpu.numpy()), SAMPLE_RATE, self.gain_db, self.ceiling_dbtp)
+                sha, nsamples = write_wav_atomic(job.out_path, arr, SAMPLE_RATE)
+            dur = nsamples / float(SAMPLE_RATE)
+            ev = {
+                "id": job.id,
+                "path": job.out_path,
+                "audio_s": round(dur, 3),
+                "samples": nsamples,
+                "sha256": sha,
+                "attempts": attempts,
+                "plausible": take.plausible,
+                "stop_reason": take.stop_reason,
+            }
+            with out_mtx:
                 total_audio_s += dur
                 passages_written += 1
                 if on_result is not None:
-                    on_result(
-                        {
-                            "id": pj.id,
-                            "path": pj.out_path,
-                            "audio_s": round(dur, 3),
-                            "samples": nsamples,
-                            "sha256": sha,
-                            "attempts": 0,
-                            "plausible": True,
-                            "stop_reason": "empty_text",
-                        }
-                    )
-            else:
-                synth_indices.append(idx)
+                    on_result(ev)
 
+        # Text with nothing to speak becomes silence (its pause tags, or 0.1 s): the model would invent speech
+        to_speak: list[PassageJob] = []
+        for job in jobs:
+            if job.suffix_tokens is not None:
+                to_speak.append(job)
+                continue
+            silence = torch.zeros(round(SAMPLE_RATE * max(0.1, job.pause_s)), dtype=torch.int16)
+            finish_wav(job, Take(None, "empty_text", True), silence, attempts=0)
+        blanks = len(jobs) - len(to_speak)
         if sort_by_length:
-            synth_indices.sort(key=lambda i: len(jobs[i].norm_text), reverse=True)
-        pending: collections.deque[int] = collections.deque(synth_indices)
+            to_speak.sort(key=lambda job: len(job.text), reverse=True)
+        pending: collections.deque[PassageJob] = collections.deque(to_speak)
 
-        # 2. Background vocoder thread + CPU WAV/mastering pool + optional lead-in retry queue
-        voc_mtx = threading.Lock()
-        voc_cv = threading.Condition(voc_mtx)
-        voc_q: collections.deque[VocoderWork] = collections.deque()
+        # Background vocoder thread + CPU WAV/mastering pool + lead-in retry queue
+        voc_cv = threading.Condition()
+        voc_q: collections.deque[tuple[PassageJob, Take]] = collections.deque()
         voc_eof = False
         voc_err: list[BaseException] = []
 
-        requeue_mtx = threading.Lock()
-        requeue_cv = threading.Condition(requeue_mtx)
-        requeue_q: collections.deque[int] = collections.deque()
+        requeue_cv = threading.Condition()
+        requeue_q: collections.deque[PassageJob] = collections.deque()
         in_flight_voc = 0
         lead_in_retries = 0
 
@@ -827,34 +777,11 @@ class BatchEngine:
                         still.append(f)
                 io_futs[:] = still
 
-        def finish_wav(item: VocoderWork, pcm_cpu: torch.Tensor) -> None:
-            nonlocal total_audio_s, passages_written
-            if pcm_cpu.numel() == 0:
-                raise RuntimeError(f"Empty waveform produced for passage id={item.id!r}")
-            if pcm_cpu.dtype == torch.int16:
-                sha, nsamples = write_pcm16_wav_atomic(item.out_path, pcm_cpu.numpy(), SAMPLE_RATE)
-            else:
-                arr = pcm_cpu.numpy()
-                arr = soft_limit(arr)
-                if self.gain_db is not None:
-                    arr = master_passage(arr, SAMPLE_RATE, self.gain_db, self.ceiling_dbtp)
-                sha, nsamples = write_wav_atomic(item.out_path, arr, SAMPLE_RATE)
-            dur = nsamples / float(SAMPLE_RATE)
-            ev = {
-                "id": item.id,
-                "path": item.out_path,
-                "audio_s": round(dur, 3),
-                "samples": nsamples,
-                "sha256": sha,
-                "attempts": item.attempts,
-                "plausible": item.plausible,
-                "stop_reason": item.stop_reason,
-            }
-            with out_mtx:
-                total_audio_s += dur
-                passages_written += 1
-                if on_result is not None:
-                    on_result(ev)
+        def submit_wav(job: PassageJob, take: Take, pcm: torch.Tensor) -> None:
+            job.fallback = job.voiced = None
+            fut = io_pool.submit(finish_wav, job, take, pcm, job.attempt + 1)
+            with io_futs_mtx:
+                io_futs.append(fut)
 
         def vocoder_loop() -> None:
             nonlocal in_flight_voc, lead_in_retries
@@ -866,42 +793,34 @@ class BatchEngine:
                 if voc_warm_err:
                     raise voc_warm_err[0]
                 while True:
-                    batch: list[VocoderWork] = []
+                    batch: list[tuple[PassageJob, Take]] = []
                     with voc_cv:
                         while not voc_q and not voc_eof:
                             voc_cv.wait()
-                        if not voc_q and voc_eof:
+                        if not voc_q:
                             return
                         while voc_q and len(batch) < 64:
                             batch.append(voc_q.popleft())
-                    with torch.cuda.stream(self.vocoder.stream):
-                        for item in batch:
-                            if item.ready_event is not None:
-                                self.vocoder.stream.wait_event(item.ready_event)
-                    pcms = self.vocoder.decode_batch([item.codes_gpu for item in batch], as_pcm16=gpu_pcm16)
-                    for item, pcm in zip(batch, pcms):
+                    for _, take in batch:
+                        self.vocoder.stream.wait_event(take.ready_event)
+                    pcms = self.vocoder.decode_batch([take.codes for _, take in batch], as_pcm16=gpu_pcm16)
+                    for (job, take), pcm in zip(batch, pcms):
+                        retry = False
                         if self.min_lead_in_ms > 0.0:
-                            pj = jobs[item.job_id]
-                            lm = measure_lead_in_ms(pcm.numpy(), SAMPLE_RATE)
-                            if lm > pj.best_lead_ms:
-                                pj.best_lead_ms = lm
-                                pj.best_pcm = pcm
-                            if lm < self.min_lead_in_ms and pj.attempt < 2:
-                                pj.attempt += 1
-                                with requeue_cv:
-                                    lead_in_retries += 1
-                                    requeue_q.append(item.job_id)
-                                    in_flight_voc -= 1
-                                    requeue_cv.notify_all()
-                                continue
-                            # Use best-lead take across attempts if final draw was shorter
-                            if lm < self.min_lead_in_ms and pj.best_pcm is not None:
-                                pcm = pj.best_pcm
-                            pj.best_pcm = None
-                        fut = io_pool.submit(finish_wav, item, pcm)
-                        with io_futs_mtx:
-                            io_futs.append(fut)
+                            lead = measure_lead_in_ms(pcm.numpy(), SAMPLE_RATE)
+                            if job.voiced is None or lead > job.voiced[2]:
+                                job.voiced = (take, pcm, lead)
+                            retry = lead < self.min_lead_in_ms and job.attempt < MAX_RETRIES
+                            if not retry and lead < self.min_lead_in_ms:
+                                take, pcm, _ = job.voiced  # the longest lead-in of all takes
+                        if retry:
+                            job.attempt += 1
+                        else:
+                            submit_wav(job, take, pcm)
                         with requeue_cv:
+                            if retry:
+                                lead_in_retries += 1
+                                requeue_q.append(job)
                             in_flight_voc -= 1
                             requeue_cv.notify_all()
             except BaseException as exc:
@@ -914,12 +833,13 @@ class BatchEngine:
         voc_thread = threading.Thread(target=vocoder_loop, name="z3-vocoder", daemon=True)
         voc_thread.start()
 
-        # 3. Main continuous-batching LM loop
+        # Main continuous-batching LM loop
         t_synth0 = time.monotonic()
         lm_stream = torch.cuda.current_stream(self.device)
         blm = self.blm
         free_slots: list[int] = list(range(self.max_batch - 1, -1, -1))
-        slot_to_job: dict[int, int] = {}
+        slot_to_job: dict[int, PassageJob] = {}
+        live_rows: list[int] = []  # rows of `blm.row_slots` that are still speaking
 
         prefill_s = 0.0
         decode_s = 0.0
@@ -928,233 +848,170 @@ class BatchEngine:
         total_slot_steps = 0
         retries = 0
         stopped = False
+        hold_admissions = False  # after an eviction, until a passage finishes and frees its KV pages for good
 
-        # Realistic page-budget helper: reserves expected remaining pages (with OutOfPages eviction backstop)
-        def live_remaining_pages() -> int:
-            rem = 0
-            for s, jid in slot_to_job.items():
-                pj = jobs[jid]
-                est = _expected_slot_pages(
-                    self.prefix_snap.length, int(pj.suffix_tokens.shape[0]), len(pj.norm_text), pj.max_frames
-                )
-                have = max(0, len(blm.lm.pages[s]) - (self.prefix_snap.length // 128))
-                rem += max(0, est - have)
-            return rem
-
-        def select_admissions(max_avail_free_slots: int) -> tuple[list[int], list[torch.Tensor], list[int], list[int]]:
+        def select_admissions() -> list[int]:
+            """Move pending passages into free slots while their expected KV pages fit; returns the new slots."""
             new_slots: list[int] = []
-            new_suffixes: list[torch.Tensor] = []
-            new_seeds: list[int] = []
-            new_mf: list[int] = []
-            avail_pages = len(blm.lm.free_pages) - live_remaining_pages()
-            while pending and free_slots and len(new_slots) < max_avail_free_slots:
-                cand = jobs[pending[0]]
-                need = _expected_slot_pages(
-                    self.prefix_snap.length, int(cand.suffix_tokens.shape[0]), len(cand.norm_text), cand.max_frames
-                )
-                # Always allow at least 1 slot when batch is empty so a single long passage can run if physically possible
-                if (slot_to_job or new_slots) and avail_pages < need:
+            # Free pages, minus what the live passages are still expected to take
+            avail_pages = len(blm.lm.free_pages)
+            for s, job in slot_to_job.items():
+                have = len(blm.lm.pages[s]) - job.prefix.length // PAGE
+                avail_pages -= max(0, job.kv_pages - have)
+            while pending and free_slots:
+                job = pending[0]
+                if slot_to_job and avail_pages < job.kv_pages:
                     break
-                if not slot_to_job and not new_slots and len(blm.lm.free_pages) < max(2, math.ceil((self.prefix_snap.length + int(cand.suffix_tokens.shape[0])) / 128) + 1):
+                # An empty batch always takes one passage, even an over-budget one, if its prompt fits
+                if not slot_to_job and len(blm.lm.free_pages) < max(
+                    2, math.ceil((job.prefix.length + len(job.suffix_tokens)) / PAGE) + 1
+                ):
                     raise RuntimeError(
-                        f"Passage {cand.id!r} requires more KV pages than pool capacity ({self.kv_pages}); increase --kv-pages"
+                        f"Passage {job.id!r} requires more KV pages than pool capacity ({self.kv_pages}); "
+                        "increase --kv-pages"
                     )
-                jid = pending.popleft()
-                pj = jobs[jid]
+                pending.popleft()
                 s = free_slots.pop()
-                slot_to_job[s] = jid
-                avail_pages -= need
+                slot_to_job[s] = job
+                job.started = True
+                avail_pages -= job.kv_pages
                 new_slots.append(s)
-                new_suffixes.append(pj.suffix_tokens)
-                new_seeds.append((pj.base_seed + pj.attempt * 7919) % 2147483647)
-                new_mf.append(pj.max_frames)
-            return new_slots, new_suffixes, new_seeds, new_mf
+            return new_slots
 
-        def drain_requeues() -> None:
-            with requeue_cv:
-                while requeue_q:
-                    pending.appendleft(requeue_q.popleft())
+        def release(slot: int) -> None:
+            blm.release_slot(slot)
+            free_slots.append(slot)
 
-        try:
-            from zonos3.lm import OutOfPages
-        except Exception:
-            class OutOfPages(RuntimeError):  # type: ignore[no-redef]
-                pass
+        from zonos3.lm import OutOfPages
 
         try:
             while not voc_err:
-                drain_requeues()
+                with requeue_cv:
+                    while requeue_q:
+                        pending.appendleft(requeue_q.popleft())
                 _check_io_errors()
-                if _check_stop():
+                if not stopped and _check_stop():
                     stopped = True
-                    pending.clear()
+                    pending = collections.deque(job for job in pending if job.started)
 
-                if not pending and not slot_to_job:
-                    # If lead-in retries are enabled, wait until in-flight vocoder items settle.
-                    # Check requeue_q under the lock first so a retry arriving after drain_requeues() is never lost.
-                    if self.min_lead_in_ms > 0.0 and not stopped:
+                # (a) Admit passages when enough slots are free (or nothing runs / tail of queue), and drop dead rows
+                new_slots: list[int] = []
+                if pending and not hold_admissions and (
+                    not slot_to_job or len(free_slots) >= min(self.min_admit, len(pending))
+                ):
+                    new_slots = select_admissions()
+                if new_slots:
+                    tp0 = time.monotonic()
+                    new = [slot_to_job[s] for s in new_slots]
+                    seeds = [(job.base_seed + job.attempt * 7919) % 2147483647 for job in new]
+                    max_frames = [job.max_frames for job in new]
+                    frame0 = blm.prefill_and_sample_first(
+                        new_slots, [job.suffix_tokens for job in new], seeds, max_frames, [job.prefix for job in new]
+                    )
+                    blm.repack_rows(live_rows, new_slots, frame0, seeds, max_frames)
+                    prefill_s += time.monotonic() - tp0
+                elif len(live_rows) != len(blm.row_slots):
+                    blm.repack_rows(live_rows)
+                live_rows = list(range(len(blm.row_slots)))
+
+                if not slot_to_job:
+                    # A take still in the vocoder may come back for a lead-in retry. Check requeue_q under the lock
+                    # first, so a retry that arrived after the drain above is never lost.
+                    if self.min_lead_in_ms > 0.0:
                         with requeue_cv:
                             if requeue_q:
                                 continue
-                            if in_flight_voc > 0 and not voc_err:
+                            if in_flight_voc > 0:
                                 requeue_cv.wait(timeout=0.05)
                                 continue
-                    break
-
-                # (a) Admit new passages when enough slots are free (or nothing running / tail of queue)
-                n_free = len(free_slots)
-                want_admit = bool(pending) and (
-                    not slot_to_job or n_free >= min(self.min_admit, len(pending))
-                )
-                if want_admit:
-                    new_slots, new_suffixes, new_seeds, new_mf = select_admissions(n_free)
-                    if new_slots:
-                        tp0 = time.monotonic()
-                        frame0, plens = blm.prefill_and_sample_first(new_slots, new_suffixes, new_seeds, new_mf)
-                        surv_rows = list(range(len(blm.row_slots)))
-                        surv_slots = list(blm.row_slots)
-                        blm.repack_rows(surv_rows, surv_slots, new_slots, frame0, plens, new_seeds, new_mf)
-                        prefill_s += time.monotonic() - tp0
-
-                if not slot_to_job:
-                    if pending and not stopped:
-                        raise RuntimeError(
-                            f"Deadlock: {len(pending)} passages pending but 0 slots could be admitted (kv_pages={self.kv_pages})"
-                        )
                     break
 
                 # (b) Run a K-step GPU burst (single CUDA graph launch; shrink to 4 steps in drain tail)
                 step_k = self.burst_steps if pending else min(self.burst_steps, 4)
                 td0 = time.monotonic()
                 try:
-                    done_l, eos_l, step_l = blm.run_burst(step_k)
+                    done_l, eos_l = blm.run_burst(step_k)
                 except OutOfPages:
-                    if len(blm.row_slots) <= 1:
+                    if len(live_rows) <= 1:
                         raise
-                    # Backstop: evict and requeue the newest slot(s) to free KV pages and retry burst
-                    evict_count = max(1, len(blm.row_slots) // 8)
-                    keep_n = len(blm.row_slots) - evict_count
-                    for s_ev in blm.row_slots[keep_n:]:
-                        jid_ev = slot_to_job.pop(s_ev)
-                        pending.appendleft(jid_ev)
-                        blm.release_slot(s_ev)
-                        free_slots.append(s_ev)
-                    blm.repack_rows(list(range(keep_n)), list(blm.row_slots[:keep_n]), [], None, [], [], [])
-                    log.warning("KV pressure hit OutOfPages; requeued %d slot(s) and continuing", evict_count)
+                    # Requeue the passages that lose the least audio, and let the others finish first
+                    def generated(row: int) -> int:
+                        slot = blm.row_slots[row]
+                        job = slot_to_job[slot]
+                        return blm.lm.length[slot] - job.prefix.length - len(job.suffix_tokens)
+
+                    n_evict = max(1, len(live_rows) // 8)
+                    evicted = sorted(live_rows, key=generated)[:n_evict]
+                    for r in evicted:
+                        s = blm.row_slots[r]
+                        pending.appendleft(slot_to_job.pop(s))
+                        release(s)
+                    live_rows = [r for r in live_rows if r not in evicted]
+                    hold_admissions = True
+                    log.warning("KV pressure hit OutOfPages; requeued %d slot(s) and continuing", n_evict)
                     continue
                 decode_s += time.monotonic() - td0
                 total_bursts += 1
                 total_steps += step_k
                 total_slot_steps += len(blm.row_slots) * step_k
 
-                # (c) Check finished slots -> duration/cap guard -> extract ALL clips -> record ONE CUDA event -> enqueue
-                if any(done_l):
-                    surv_rows: list[int] = []
-                    surv_slots: list[int] = []
-                    ready_work: list[VocoderWork] = []
-                    slots_to_release: list[int] = []
-
-                    for r_idx, (s, is_done, eos_end) in enumerate(zip(blm.row_slots, done_l, eos_l)):
-                        if not is_done:
-                            surv_rows.append(r_idx)
-                            surv_slots.append(s)
-                            continue
-                        jid = slot_to_job.pop(s)
-                        pj = jobs[jid]
-                        frames = max(0, int(eos_end))
-                        hit_cap = frames >= pj.max_frames
-                        stop_reason = "length" if hit_cap else "eos"
-                        audio_s = frames / FRAME_RATE
-                        spoken_chars = max(len(pj.raw_text.strip()), len(pj.norm_text.strip()))
-                        expected_s = max(0.5, spoken_chars / 15.0)
-                        plausible = duration_plausible(audio_s, spoken_chars, hit_cap=hit_cap)
-
-                        codes_gpu = blm.extract_codes_gpu(s, frames)
-                        slots_to_release.append(s)
-
-                        # Keep best non-empty take across attempts as fallback
-                        better = audio_s > 0.0 and (
-                            pj.best_codes is None
-                            or (not pj.best_plausible and plausible)
-                            or (
-                                pj.best_plausible == plausible
-                                and abs(audio_s - expected_s) < abs(pj.best_audio_s - expected_s)
-                            )
-                        )
-                        if better:
-                            pj.best_audio_s = audio_s
-                            pj.best_stop_reason = stop_reason
-                            pj.best_plausible = plausible
-                            if not plausible:
-                                pj.best_codes = codes_gpu.cpu()
-
-                        if not plausible and pj.attempt < 2:
-                            pj.attempt += 1
+                # (c) Judge finished takes, then hand the good ones to the vocoder
+                done_rows = [r for r, done in enumerate(done_l) if done]
+                if not done_rows:
+                    continue
+                live_rows = [r for r, done in enumerate(done_l) if not done]
+                hold_admissions = False
+                ready: list[tuple[PassageJob, Take]] = []
+                done_slots = [blm.row_slots[r] for r in done_rows]
+                for r, s in zip(done_rows, done_slots):
+                    job = slot_to_job.pop(s)
+                    frames = eos_l[r]
+                    hit_cap = frames >= job.max_frames
+                    audio_s = frames / FRAME_RATE
+                    take = Take(
+                        codes=blm.extract_codes_gpu(s, frames),
+                        stop_reason="length" if hit_cap else "eos",
+                        plausible=duration_plausible(
+                            audio_s, job.spoken_chars, hit_cap=hit_cap, pause_s=job.pause_s
+                        ),
+                    )
+                    if not take.plausible:
+                        # Keep the implausible take closest to the expected duration
+                        miss_s = abs(audio_s - max(0.5, job.spoken_chars / 15.0) - job.pause_s)
+                        if frames > 0 and (job.fallback is None or miss_s < job.fallback[1]):
+                            job.fallback = (replace(take, codes=take.codes.cpu()), miss_s)
+                        if job.attempt < MAX_RETRIES:
+                            job.attempt += 1
                             retries += 1
-                            pending.appendleft(jid)
+                            pending.appendleft(job)
                             continue
-
-                        final_stop = stop_reason
-                        final_plausible = plausible
-                        if not plausible and pj.best_codes is not None:
-                            codes_gpu = pj.best_codes.to(self.device, non_blocking=True)
-                            final_stop = pj.best_stop_reason
-                            final_plausible = pj.best_plausible
-                        pj.best_codes = None
-
-                        if int(codes_gpu.shape[-1]) == 0:
+                        if job.voiced is not None:  # an earlier plausible take, retried only for its lead-in
+                            submit_wav(job, job.voiced[0], job.voiced[1])
+                            continue
+                        if job.fallback is None:
                             raise RuntimeError(
-                                f"Passage {pj.id!r} produced 0 audio frames after {pj.attempt + 1} attempts"
+                                f"Passage {job.id!r} produced 0 audio frames after {job.attempt + 1} attempts"
                             )
+                        take = job.fallback[0]
+                        take.codes = take.codes.to(self.device, non_blocking=True)
+                    ready.append((job, take))
 
-                        ready_work.append(
-                            VocoderWork(
-                                job_id=jid,
-                                id=pj.id,
-                                out_path=pj.out_path,
-                                codes_gpu=codes_gpu,
-                                stop_reason=final_stop,
-                                attempts=pj.attempt + 1,
-                                plausible=final_plausible,
-                            )
-                        )
+                # The copies made by extract_codes_gpu are queued on lm_stream, so the slots can be reused
+                for s in done_slots:
+                    release(s)
 
-                    # Release slots now that extract_codes_gpu has queued copies on lm_stream
-                    for s in slots_to_release:
-                        blm.release_slot(s)
-                        free_slots.append(s)
-
-                    # H1 FIX: Record ONE event AFTER ALL extractions & H2D copies in this burst are queued!
-                    if ready_work:
-                        ev = torch.cuda.Event()
-                        ev.record(lm_stream)
-                        for work in ready_work:
-                            work.ready_event = ev
-                        with requeue_cv:
-                            in_flight_voc += len(ready_work)
-                        with voc_cv:
-                            voc_q.extend(ready_work)
-                            voc_cv.notify_all()
-
-                    # Immediately repack surviving rows (or admit right away if due!)
-                    drain_requeues()
-                    new_slots = []
-                    new_suffixes = []
-                    new_seeds = []
-                    new_mf = []
-                    n_free = len(free_slots)
-                    if pending and not stopped and (not surv_slots or n_free >= min(self.min_admit, len(pending))):
-                        new_slots, new_suffixes, new_seeds, new_mf = select_admissions(n_free)
-                    if new_slots:
-                        tp0 = time.monotonic()
-                        frame0, plens = blm.prefill_and_sample_first(new_slots, new_suffixes, new_seeds, new_mf)
-                        blm.repack_rows(surv_rows, surv_slots, new_slots, frame0, plens, new_seeds, new_mf)
-                        prefill_s += time.monotonic() - tp0
-                    elif surv_slots:
-                        blm.repack_rows(surv_rows, surv_slots, [], None, [], [], [])
-                    else:
-                        blm.row_slots = []
-                        blm.cur_bucket = 0
+                if ready:
+                    # One event, recorded after every extraction and H2D copy of this burst, so the vocoder never
+                    # reads codes early
+                    ev = torch.cuda.Event()
+                    ev.record(lm_stream)
+                    for _, take in ready:
+                        take.ready_event = ev
+                    with requeue_cv:
+                        in_flight_voc += len(ready)
+                    with voc_cv:
+                        voc_q.extend(ready)
+                        voc_cv.notify_all()
         finally:
             t_vw0 = time.monotonic()
             with voc_cv:
@@ -1187,10 +1044,9 @@ class BatchEngine:
             raise RuntimeError(f"Vocoder thread failed: {voc_err[0]}") from voc_err[0]
         if io_err is not None:
             raise RuntimeError(f"WAV writer failed: {io_err}") from io_err
-        if not stopped and passages_written != len(jobs):
-            raise RuntimeError(
-                f"Incomplete run: wrote {passages_written} of {len(jobs)} requested passages"
-            )
+        expected = blanks + sum(job.started for job in to_speak)
+        if passages_written != expected:
+            raise RuntimeError(f"Incomplete run: wrote {passages_written} of {expected} started passages")
 
         synth_s = time.monotonic() - t_synth0
         rt_x = total_audio_s / max(1e-6, synth_s)
@@ -1213,7 +1069,6 @@ class BatchEngine:
             "prefill_s": round(prefill_s, 3),
             "decode_s": round(decode_s, 3),
             "sample_s": 0.0,
-            "voc_wait_s": round(voc_wait_s, 3),
             "zac_wait_s": round(voc_wait_s, 3),
             "bursts": total_bursts,
             "steps": total_steps,
@@ -1231,20 +1086,12 @@ class BatchEngine:
         }
 
 
-def _default_nvfp4_cache() -> Path | None:
-    env = os.environ.get("ZONOS3_NVFP4_CACHE")
-    if env is not None:
-        return Path(env).expanduser() if env.strip() else None
-    base = Path(os.environ.get("ZONOS3_CACHE") or (Path.home() / ".cache" / "zonos3")).expanduser()
-    return base / "lm_experts_nvfp4_repacked.safetensors"
-
-
-def _default_voice_cache() -> Path | None:
-    env = os.environ.get("ZONOS3_VOICE_CACHE")
-    if env is not None:
-        return Path(env).expanduser() if env.strip() else None
-    base = Path(os.environ.get("ZONOS3_CACHE") or (Path.home() / ".cache" / "zonos3")).expanduser()
-    return base / "voice_cache"
+def _default_cache(env_name: str, leaf: str) -> Path | None:
+    """`$env_name` if set (empty: no cache), else `leaf` in the package's cache directory."""
+    env = os.environ.get(env_name)
+    if env is None:
+        return cache_root() / leaf
+    return Path(env).expanduser() if env.strip() else None
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -1266,7 +1113,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="GDN recurrent state dtype (fp16 halves state VRAM and speeds up the GDN kernel ~2x)",
     )
     ap.add_argument("--device", type=int, default=0)
-    ap.add_argument("--batch", type=int, default=384, help="Max concurrent slots (up to 384 on 80GB, 512-640 on 94GB)")
+    ap.add_argument(
+        "--batch",
+        type=int,
+        default=384,
+        help="Max concurrent slots (80 on a 32 GB RTX 5090, 256-384 on 80 GB, 512 on 94 GB)",
+    )
     ap.add_argument("--kv-pages", type=int, default=None)
     ap.add_argument("--max-prefill-rows", type=int, default=8192)
     ap.add_argument("--burst-steps", type=int, default=8)
@@ -1287,24 +1139,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument(
         "--nvfp4-cache",
         type=Path,
-        default=_default_nvfp4_cache(),
+        default=_default_cache("ZONOS3_NVFP4_CACHE", "lm_experts_nvfp4_repacked.safetensors"),
         help="Disk cache path for pre-repacked NVFP4 expert weights (pass '' via env to disable)",
     )
     ap.add_argument(
         "--voice-cache-dir",
         type=Path,
-        default=_default_voice_cache(),
+        default=_default_cache("ZONOS3_VOICE_CACHE", "voice_cache"),
         help="Disk cache dir for encoded narrator voice prefix",
     )
     ap.add_argument("--no-nvfp4-cache", action="store_true", help="Disable pre-repacked NVFP4 disk cache")
     ap.add_argument("--no-voice-cache", action="store_true", help="Disable narrator prefix disk cache")
     ap.add_argument(
         "--sort-by-length",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
         default=True,
         help="Schedule longest passages first to minimize drain tail (default: enabled)",
     )
-    ap.add_argument("--no-sort-by-length", dest="sort_by_length", action="store_false")
     args = ap.parse_args(argv)
 
     stop_requested = False
@@ -1316,7 +1167,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     signal.signal(signal.SIGTERM, _sig)
     signal.signal(signal.SIGINT, _sig)
 
-    reqs = [json.loads(line) for line in args.requests.read_text(encoding="utf-8").splitlines() if line.strip()]
+    with open(args.requests, encoding="utf-8") as f:
+        reqs = [json.loads(line) for line in f if line.strip()]
     engine = BatchEngine(
         voice=args.voice,
         artifact=args.artifact,
@@ -1348,7 +1200,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         reqs,
         args.out_dir,
         on_result=lambda ev: print(json.dumps(ev), flush=True),
-        stop_flag=lambda: stop_requested,
+        should_stop=lambda: stop_requested,
         sort_by_length=args.sort_by_length,
     )
     print(json.dumps(stats), flush=True)
