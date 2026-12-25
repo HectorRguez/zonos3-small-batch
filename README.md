@@ -244,9 +244,9 @@ The Python defaults are not the CLI's: 128 slots, both disk caches off, no sorti
 
 ## Limits
 
-- Hopper only. The kernels are CuTe DSL compiled for `sm_90a`, so H100 or H200. Every number here is from an H100; H200 is untested.
+- GPU support. Hopper (`sm_90a`, H100/H200) runs the full 61B checkpoint natively via CuTe DSL (`359–625×` RT). Blackwell (`sm_120`, RTX 5090 32 GB) runs via the fused Triton/cuBLAS backend in `sm120_ops.py` with the pruned 42.5B checkpoint (`HectorRguez/ZONOS3-Small-TTS-Pruned-42B-NVFP4`, up to `179.5×` RT at `B=80`, `29.5 GiB` peak VRAM).
 - VRAM. 384 slots peaked at 70–75 GiB, 512 at 77 GiB and 640 at 82–87 GiB, all on the 94 GB NVL. On an 80 GB H100 we ran up to 256 slots, with fp32 state. 384 should fit there, 512 would leave under 2 GiB, and 640 will not fit. The startup VRAM check is loose and may not stop you.
-- One narrator per run, one GPU per process. A second voice is a second run.
+- One narrator per run, one GPU per process. A second voice is a second run; `engine.set_voice("other.wav", ref_text=...)` switches between runs without reloading the model.
 - Passages up to 66.7 s. A slot that hits the 1,000-frame cap (or 5 s plus 0.3 s per character) is retried and flagged with `"stop_reason": "length"` in the JSONL event. Split long text before it reaches the JSONL.
 - Short jobs don't fill the batch. At one hour of audio most slots stay empty and the boot is 36% of the job; below that it is more.
 

@@ -579,6 +579,32 @@ class OfflineBatchLM:
         self.dec_eos_end[:b].fill_(-1)
 
     # -------------------------------------------------------------------------------- GPU-HBM Prefix Cache
+    def assert_no_active_slots(self) -> None:
+        """Raise `RuntimeError` if any non-scratch slot or decode row is still active."""
+        lm = self.lm
+        busy = [
+            s for s in range(len(lm.length)) if s != self.scratch_slot and (lm.length[s] > 0 or lm.pages[s])
+        ]
+        if self.row_slots or busy:
+            raise RuntimeError(
+                f"Cannot clear the narrator prefix while slots are active (rows={self.row_slots}, slots={busy})"
+            )
+
+    def clear_prefix_cache(self) -> None:
+        """Drop the narrator prefix and return its shared full KV pages to the pool (no-op without a prefix).
+
+        Raises `RuntimeError`, changing nothing, while any slot is in use: live slots map the shared pages.
+        """
+        self.assert_no_active_slots()
+        if self.prefix is None:
+            return
+        lm = self.lm
+        for p in reversed(self.prefix.full_pages):
+            if p != self.scratch_page and p in self.shared_pages:
+                self.shared_pages.remove(p)
+                lm.free_pages.append(p)
+        self.prefix = None
+
     @torch.inference_mode()
     def build_prefix_cache(
         self,
@@ -586,37 +612,39 @@ class OfflineBatchLM:
         override: torch.Tensor | None = None,
         override_rows: torch.Tensor | None = None,
     ) -> GpuPrefixSnapshot:
-        """Prefill the shared narrator prefix once in slot 0 and pin its state in GPU HBM."""
+        """Prefill the shared narrator prefix once in slot 0 and pin its state in GPU HBM.
+
+        Replaces any existing prefix. If the build fails, slot 0 and its KV pages are released.
+        """
         from zonos3.lm import PrefillItem
 
         lm = self.lm
         seg = self.seg
-        assert lm.length[0] == 0 and not lm.pages[0]
-        lm.prefill([PrefillItem(slot=0, tokens=prefix_tokens, override=override, override_rows=override_rows, want=False)])
-        plen = lm.length[0]
-        n_full = plen // PAGE
-        has_tail = (plen % PAGE) != 0
-        slot_pages = list(lm.pages[0])
-        full_pages = slot_pages[:n_full]
-        self.shared_pages.update(full_pages)
-
-        tail_k = tail_v = None
+        self.clear_prefix_cache()
+        try:
+            lm.prefill(
+                [PrefillItem(slot=0, tokens=prefix_tokens, override=override, override_rows=override_rows, want=False)]
+            )
+            plen = lm.length[0]
+            n_full = plen // PAGE
+            has_tail = (plen % PAGE) != 0
+            slot_pages = list(lm.pages[0])
+            snap = GpuPrefixSnapshot(
+                length=plen,
+                full_pages=slot_pages[:n_full],
+                has_tail=has_tail,
+                gdn_state=seg.gdn_state[:, 0].clone(),
+                gdn_ring=seg.gdn_ring[:, 0].clone(),
+                tail_k=seg.pool_k[:, slot_pages[n_full]].clone() if has_tail else None,
+                tail_v=seg.pool_v[:, slot_pages[n_full]].clone() if has_tail else None,
+            )
+        except BaseException:
+            self.release_slot(0)  # nothing is shared yet, so every page goes back to the pool
+            raise
+        self.shared_pages.update(snap.full_pages)
         if has_tail:
-            tp = slot_pages[n_full]
-            tail_k = seg.pool_k[:, tp].clone()
-            tail_v = seg.pool_v[:, tp].clone()
             # Return the temporary tail page to free_pages
-            lm.free_pages.append(tp)
-
-        snap = GpuPrefixSnapshot(
-            length=plen,
-            full_pages=full_pages,
-            has_tail=has_tail,
-            gdn_state=seg.gdn_state[:, 0].clone(),
-            gdn_ring=seg.gdn_ring[:, 0].clone(),
-            tail_k=tail_k,
-            tail_v=tail_v,
-        )
+            lm.free_pages.append(slot_pages[n_full])
         # Clear slot 0 bookkeeping without freeing the shared full_pages
         lm.pages[0] = []
         lm.page_table_host[0].zero_()

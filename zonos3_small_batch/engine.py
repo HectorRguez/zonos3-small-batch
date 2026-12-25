@@ -20,7 +20,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Iterable, Sequence
+from typing import Any, Callable, Iterable, Sequence
 
 import numpy as np
 import torch
@@ -37,6 +37,8 @@ from .mastering import (
 )
 
 log = logging.getLogger(__name__)
+
+_UNSET: Any = object()  # "argument omitted", where None is itself a meaningful value
 
 FRAME_RATE = 15.0
 TTS_ONLY_FILES = (
@@ -212,13 +214,24 @@ def load_narrator_voice(
     if wave.numel() > 240 * sr:
         wave = wave[: 240 * sr]
     we_path = artifact / cfg.wave_encoder
-    we = load_wave_encoder(we_path, device)
+    enc_device = device
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+        try:
+            free_b, _ = torch.cuda.mem_get_info(device)
+            if free_b < int(2.5 * (1 << 30)):
+                log.info("Low free VRAM (%.2f GiB); running WaveEncoder on CPU to avoid OOM", free_b / (1 << 30))
+                enc_device = torch.device("cpu")
+        except Exception:
+            pass
+    we = load_wave_encoder(we_path, enc_device)
     with torch.inference_mode():
-        wave_44k = resample(wave.to(device), sr, SAMPLE_RATE)
+        wave_44k = resample(wave.to(enc_device), sr, SAMPLE_RATE)
         latents = we.encode(wave_44k)  # CPU float32 [F, 1024]
     del we, wave_44k
     gc.collect()
-    torch.cuda.empty_cache()
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
     return Voice(latents, ref_text)
 
 
@@ -427,52 +440,12 @@ class BatchEngine:
 
         # 1. Load cached prefix (tokens + refcomp override) OR encode narrator voice once & cache (~380 KB!)
         t_v0 = time.monotonic()
-        from zonos3 import safetensors as _zst
-
-        vcache_file = None
-        if voice_cache_dir is not None and voice:
-            vp = Path(voice)
-            if not vp.is_file():
-                raise FileNotFoundError(f"Voice file not found: {voice!r}")
-            # Hash actual file bytes + artifact identity + conditioning so edits or model swaps invalidate cache
-            content_sha = _file_sha256(vp)
-            vkey = hashlib.sha256(
-                f"v2:{content_sha}:{self.artifact.resolve()}:{revision or ''}:{ref_text or ''}:{instructions or ''}".encode()
-            ).hexdigest()[:20]
-            vcache_file = Path(voice_cache_dir) / f"prefix_{vkey}.safetensors"
-
-        if vcache_file is not None and vcache_file.is_file():
-            with _zst.open(vcache_file) as f:
-                prefix_tokens = f.read("tokens")
-                prefix_ov = f.read("override").to(self.device) if "override" in f else None
-                prefix_ov_rows = f.read("override_rows") if "override_rows" in f else None
-        else:
-            voice_obj = (
-                load_narrator_voice(voice, self.artifact, self.cfg, self.device, ref_text=ref_text)
-                if voice
-                else None
-            )
-            from zonos3.lm import rope_table
-
-            tmp_rope = rope_table(self.cfg, self.device)
-            prefix_tokens, prefix_ov, prefix_ov_rows = compute_shared_prefix(
-                self.tokenizer, voice_obj, instructions, False, self.artifact, self.cfg, self.device, tmp_rope
-            )
-            del tmp_rope, voice_obj
-            gc.collect()
-            torch.cuda.empty_cache()
-            if vcache_file is not None:
-                try:
-                    vcache_file.parent.mkdir(parents=True, exist_ok=True)
-                    to_w = {"tokens": prefix_tokens.cpu()}
-                    if prefix_ov is not None and prefix_ov_rows is not None:
-                        to_w["override"] = prefix_ov.cpu()
-                        to_w["override_rows"] = prefix_ov_rows.cpu()
-                    tmp = vcache_file.with_name(f"{vcache_file.name}.{os.getpid()}.{threading.get_ident()}.part")
-                    _zst.write(tmp, to_w)
-                    os.replace(tmp, vcache_file)
-                except OSError as exc:
-                    log.warning("Failed to write narrator prefix cache %s: %s", vcache_file, exc)
+        self._voice_cache_dir = Path(voice_cache_dir) if voice_cache_dir is not None else None
+        self._revision = revision
+        voice_key = self._make_voice_key(voice, ref_text, instructions)
+        prefix_tokens, prefix_ov, prefix_ov_rows = self._prepare_prefix(
+            voice, ref_text, instructions, content_sha=voice_key[0]
+        )
         self.voice_prep_s = time.monotonic() - t_v0
 
         # 2. Size KV pages from free VRAM and load OfflineBatchLM + FastZacDecoder
@@ -517,7 +490,8 @@ class BatchEngine:
             gdn_dtype=gdn_dtype,
             nvfp4_cache_path=nvfp4_cache_path,
         )
-        self.blm.set_sampling(temperature, top_k, top_p, repetition_penalty)
+        self._sampling = (temperature, top_k, top_p, repetition_penalty)
+        self.blm.set_sampling(*self._sampling)
         self.load_lm_s = time.monotonic() - t_lm0
 
         t_zac0 = time.monotonic()
@@ -538,6 +512,7 @@ class BatchEngine:
 
         t_p0 = time.monotonic()
         self.prefix_snap = self.blm.build_prefix_cache(prefix_tokens, prefix_ov, prefix_ov_rows)
+        self._voice_key: tuple | None = voice_key
         del prefix_tokens, prefix_ov, prefix_ov_rows
         self.prefix_s = time.monotonic() - t_p0
         self.boot_s = time.monotonic() - t0
@@ -545,6 +520,143 @@ class BatchEngine:
         from zonos3 import safetensors
 
         safetensors.close_readers()
+
+    @staticmethod
+    def _make_voice_key(voice: str | None, ref_text: str | None, instructions: str | None) -> tuple:
+        """Identity of a narrator prefix: `(voice file SHA-256, ref_text, instructions)`.
+
+        Hashes the file's bytes, so a rewritten file at the same path counts as a new voice and a copy at
+        another path does not.
+        """
+        if not voice:
+            return (None, None, instructions)  # ref_text is only used alongside a voice
+        vp = Path(voice)
+        if not vp.is_file():
+            raise FileNotFoundError(f"Voice file not found: {voice!r}")
+        return (_file_sha256(vp), ref_text, instructions)
+
+    def _prepare_prefix(
+        self,
+        voice: str | None,
+        ref_text: str | None,
+        instructions: str | None,
+        *,
+        content_sha: str | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+        """Load `(tokens, override, override_rows)` from the disk cache, or encode the voice and cache it.
+
+        `content_sha` is the voice file's SHA-256 if already known. WaveEncoder and refcomp weights are freed
+        before returning.
+        """
+        from zonos3 import safetensors as _zst
+
+        vcache_file = None
+        if self._voice_cache_dir is not None and voice:
+            # Hash actual file bytes + artifact identity + conditioning so edits or model swaps invalidate cache
+            if content_sha is None:
+                content_sha = self._make_voice_key(voice, ref_text, instructions)[0]
+            vkey = hashlib.sha256(
+                f"v2:{content_sha}:{self.artifact.resolve()}:{self._revision or ''}:{ref_text or ''}:{instructions or ''}".encode()
+            ).hexdigest()[:20]
+            vcache_file = self._voice_cache_dir / f"prefix_{vkey}.safetensors"
+
+        if vcache_file is not None and vcache_file.is_file():
+            with _zst.open(vcache_file) as f:
+                prefix_tokens = f.read("tokens")
+                prefix_ov = f.read("override").to(self.device) if "override" in f else None
+                prefix_ov_rows = f.read("override_rows") if "override_rows" in f else None
+            return prefix_tokens, prefix_ov, prefix_ov_rows
+
+        from zonos3.lm import rope_table
+
+        try:
+            voice_obj = (
+                load_narrator_voice(voice, self.artifact, self.cfg, self.device, ref_text=ref_text)
+                if voice
+                else None
+            )
+            tmp_rope = rope_table(self.cfg, self.device)
+            prefix_tokens, prefix_ov, prefix_ov_rows = compute_shared_prefix(
+                self.tokenizer, voice_obj, instructions, False, self.artifact, self.cfg, self.device, tmp_rope
+            )
+            del tmp_rope, voice_obj
+        finally:
+            _zst.close_readers()  # idle reader threads would outlive a voice switch
+            gc.collect()
+            torch.cuda.empty_cache()
+        if vcache_file is not None:
+            try:
+                vcache_file.parent.mkdir(parents=True, exist_ok=True)
+                to_w = {"tokens": prefix_tokens.cpu()}
+                if prefix_ov is not None and prefix_ov_rows is not None:
+                    to_w["override"] = prefix_ov.cpu()
+                    to_w["override_rows"] = prefix_ov_rows.cpu()
+                tmp = vcache_file.with_name(f"{vcache_file.name}.{os.getpid()}.{threading.get_ident()}.part")
+                _zst.write(tmp, to_w)
+                os.replace(tmp, vcache_file)
+            except OSError as exc:
+                log.warning("Failed to write narrator prefix cache %s: %s", vcache_file, exc)
+        return prefix_tokens, prefix_ov, prefix_ov_rows
+
+    def set_voice(
+        self,
+        voice: str | None,
+        *,
+        ref_text: str | None = None,
+        instructions: str | None = None,
+        language: str | None = None,
+        gain_db: float | None = _UNSET,
+        ceiling_dbtp: float | None = _UNSET,
+        min_lead_in_ms: float | None = None,
+        temperature: float | None = None,
+        top_k: int | None = None,
+        top_p: float | None = None,
+        repetition_penalty: float | None = None,
+    ) -> bool:
+        """Switch narrator between `run()` calls without reloading the model.
+
+        `voice`, `ref_text` and `instructions` together replace the current narrator, so an omitted `ref_text`
+        or `instructions` means none. Every other argument keeps its current value when omitted. Pass
+        `gain_db=None` to turn mastering off, `ceiling_dbtp=None` for the default ceiling, and `language=""`
+        to turn text normalization off.
+
+        Returns True if the narrator prefix was rebuilt, False if the current one was reused. Raises
+        `FileNotFoundError` (no such voice) or `RuntimeError` (slots still active) with the engine unchanged.
+        If encoding the new voice fails, the engine has no voice until a later `set_voice()` succeeds.
+        """
+        voice_key = self._make_voice_key(voice, ref_text, instructions)
+        rebuild = voice_key != self._voice_key
+        if rebuild:
+            self.blm.assert_no_active_slots()
+            if self.device.type == "cuda":
+                torch.cuda.empty_cache()
+            # Prepare the new prefix BEFORE clearing the old one so encoding errors leave the old voice intact.
+            t0 = time.monotonic()
+            prefix = self._prepare_prefix(voice, ref_text, instructions, content_sha=voice_key[0])
+            self.voice_prep_s = time.monotonic() - t0
+            self.blm.clear_prefix_cache()
+            self._voice_key = None
+            self.prefix_snap = None  # also drops the old snapshot's GPU tensors
+            t0 = time.monotonic()
+            self.prefix_snap = self.blm.build_prefix_cache(*prefix)
+            self.prefix_s = time.monotonic() - t0
+            self._voice_key = voice_key
+            self.instructions = instructions
+
+        if language is not None:
+            self.language = language
+        if gain_db is not _UNSET:
+            self.gain_db = gain_db
+        if ceiling_dbtp is not _UNSET:
+            self.ceiling_dbtp = -3.0 if ceiling_dbtp is None else float(ceiling_dbtp)
+        if min_lead_in_ms is not None:
+            self.min_lead_in_ms = max(0.0, float(min_lead_in_ms))
+        requested = (temperature, top_k, top_p, repetition_penalty)
+        sampling = tuple(old if new is None else new for old, new in zip(self._sampling, requested))
+        if sampling != self._sampling:
+            self.blm.set_sampling(*sampling)
+            self._sampling = sampling
+        return rebuild
 
     def _prepare_text(self, raw: str) -> str:
         from zonos3 import prompt, tags, textnorm
@@ -566,6 +678,8 @@ class BatchEngine:
         should_stop: Callable[[], bool] | None = None,
         sort_by_length: bool = False,
     ) -> dict:
+        if self.prefix_snap is None:
+            raise RuntimeError("No narrator prefix: the last set_voice() failed; call set_voice() again before run()")
         out_path = Path(out_dir)
         out_path.mkdir(parents=True, exist_ok=True)
         stop_cb = stop_flag or should_stop
@@ -876,10 +990,13 @@ class BatchEngine:
                     pending.clear()
 
                 if not pending and not slot_to_job:
-                    # If lead-in retries are enabled, wait until in-flight vocoder items settle
+                    # If lead-in retries are enabled, wait until in-flight vocoder items settle.
+                    # Check requeue_q under the lock first so a retry arriving after drain_requeues() is never lost.
                     if self.min_lead_in_ms > 0.0 and not stopped:
                         with requeue_cv:
-                            if in_flight_voc > 0 and not requeue_q and not voc_err:
+                            if requeue_q:
+                                continue
+                            if in_flight_voc > 0 and not voc_err:
                                 requeue_cv.wait(timeout=0.05)
                                 continue
                     break
@@ -1044,6 +1161,16 @@ class BatchEngine:
                 voc_eof = True
                 voc_cv.notify_all()
             voc_thread.join()
+            # Release any slots left occupied on abort/exception so set_voice() remains usable on warm workers.
+            try:
+                stale_slots = set(slot_to_job.keys()) | set(blm.row_slots)
+                for s in stale_slots:
+                    blm.release_slot(s)
+                slot_to_job.clear()
+                blm.row_slots = []
+                blm.cur_bucket = 0
+            except Exception as exc:
+                log.warning("Failed to release stale slots during run() cleanup: %s", exc)
             io_err: BaseException | None = None
             with io_futs_mtx:
                 remaining_futs = list(io_futs)
