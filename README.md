@@ -158,7 +158,7 @@ Three builds appear in the figures. The first two admitted 16 passages at a time
 
 ## Quickstart
 
-You need an H100 or H200, Linux, NVIDIA driver 570 or newer and about 80 GB of disk. Write one passage per line, with an `id` that names its output file and an optional `seed`:
+You need an **H100 / H200** (for the full 61B checkpoint, ~80 GB disk) or an **RTX 5090 32 GB** (for the TTS-pruned 42.5B checkpoint, ~35 GB disk), Linux, and NVIDIA driver 570 or newer. Write one passage per line, with an `id` that names its output file and an optional `seed`:
 
 ```jsonl
 {"id": "ch01-0001", "input": "Call me Ishmael. Some years ago, never mind how long precisely."}
@@ -177,7 +177,7 @@ docker run --rm --gpus all \
   --language en --zac keep2 --out-dir out requests.jsonl
 ```
 
-`/cache` holds the weights, the repacked experts, the exported `keep2` decoder, the narrator prefix and the compiled kernels. The default is 384 slots. Use `--batch 512` or `--batch 640` on a 94 GB card.
+`/cache` holds the weights, the repacked experts, the exported `keep2` decoder, the narrator prefix and the compiled kernels. The default is 384 slots. Use `--batch 512` or `--batch 640` on a 94 GB H100 NVL, or `--artifact HectorRguez/ZONOS3-Small-TTS-Pruned-42B-NVFP4 --batch 64` on a 32 GB RTX 5090.
 
 Each passage is written to `out/<id>.wav` (44.1 kHz mono PCM16) through a temp file and a rename, and a JSON line goes to stdout as it lands. The last line is the run's stats, here from the 8.7-hour excerpt:
 
@@ -190,8 +190,9 @@ Each passage is written to `out/<id>.wav` (44.1 kHz mono PCM16) through a temp f
 
 | Flag | Default | |
 |---|---|---|
+| `--artifact` | `Zyphra/ZONOS3-Small` | Hugging Face repo or local path. Use `HectorRguez/ZONOS3-Small-TTS-Pruned-42B-NVFP4` for 32 GB GPUs (RTX 5090). |
 | `--voice` | none | Narrator reference: a `.wav`, a saved `.safetensors` voice or a `.codes.npy`. Pass its transcript with `--ref-text`, as every run here did. |
-| `--batch` | `384` | Slots. 512 and 640 need the 94 GB H100 NVL. |
+| `--batch` | `384` | Slots. Use `64`–`80` on a 32 GB RTX 5090, up to `384` on 80 GB, and `512`–`640` on a 94 GB H100 NVL. |
 | `--min-admit` | `48` | Passages admitted per prefill. The 4.1- and 8.7-hour runs used 64. |
 | `--zac` | `full` | `full`, `keep2`, or a path to a decoder file. |
 | `--precision` | `nvfp4` | `q8` is accepted (55 GiB of experts, no repack cache). None of our runs used it. |

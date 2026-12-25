@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "zonos3-small-batch"
 version = "0.1.0"
-description = "High-throughput offline batch TTS engine for Zyphra/ZONOS3-Small on NVIDIA Hopper GPUs"
+description = "High-throughput offline batch TTS engine for Zyphra/ZONOS3-Small on NVIDIA Hopper and Blackwell GPUs"
 readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.12"

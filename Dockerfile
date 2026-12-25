@@ -1,10 +1,10 @@
-# High-throughput offline batch TTS image for Zyphra/ZONOS3-Small on NVIDIA Hopper (sm_90a: H100 / H200)
+# High-throughput offline batch TTS image for Zyphra/ZONOS3-Small on NVIDIA Hopper (sm_90a) and Blackwell (sm_120)
 FROM nvidia/cuda:12.8.1-devel-ubuntu24.04
 
 ARG ZONOS3_SMALL_COMMIT=afdf4d000d1423b11fca777fa0a9ed2958ef740c
 
 LABEL org.opencontainers.image.source="https://github.com/HectorRguez/zonos3-small-batch" \
-      org.opencontainers.image.description="High-throughput offline batch TTS engine for Zyphra/ZONOS3-Small (Hopper sm_90a)" \
+      org.opencontainers.image.description="High-throughput offline batch TTS engine for Zyphra/ZONOS3-Small (Hopper sm_90a & Blackwell sm_120)" \
       org.opencontainers.image.licenses="MIT"
 
 ENV DEBIAN_FRONTEND=noninteractive \
@@ -17,7 +17,8 @@ ENV DEBIAN_FRONTEND=noninteractive \
     ZONOS3_NVFP4_CACHE=/cache/zonos3/lm_experts_nvfp4_repacked.safetensors \
     ZONOS3_VOICE_CACHE=/cache/zonos3/voice_cache \
     CUTE_DSL_CACHE_DIR=/cache/cute_dsl \
-    QUACK_CACHE_DIR=/cache/quack
+    QUACK_CACHE_DIR=/cache/quack \
+    TRITON_CACHE_DIR=/cache/triton
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     git curl ca-certificates python3.12 python3.12-venv python3.12-dev libsndfile1 ffmpeg \
@@ -49,7 +50,7 @@ COPY pyproject.toml README.md LICENSE ./
 COPY zonos3_small_batch ./zonos3_small_batch
 RUN uv pip install --python /opt/venv/bin/python --no-deps -e .
 
-RUN mkdir -p /cache/huggingface /cache/zonos3 /cache/cute_dsl /cache/quack /work
+RUN mkdir -p /cache/huggingface /cache/zonos3 /cache/cute_dsl /cache/quack /cache/triton /work
 VOLUME ["/cache", "/work"]
 WORKDIR /work
 
