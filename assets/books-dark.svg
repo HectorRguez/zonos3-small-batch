@@ -1,0 +1,154 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 896 674" width="896" height="674" role="img" aria-label="Speed of 16 audiobook renders on half an RTX PRO 6000, as a multiple of real time: synthesis alone, then the whole job. Witch Wood (11.3 hours, English): Rupert 144x and 103x, 4 retries per 100 passages, 83 s boot; Imogen 111x and 86x, 39 retries per 100 passages, 81 s boot. Dulce dueño (7.7 hours, Spanish): Mateo 94x and 71x, 52 retries per 100 passages, 82 s boot; Clara 100x and 73x, 42 retries per 100 passages, 80 s boot. Nazarín (6.8 hours, Spanish): Mateo 94x and 68x, 51 retries per 100 passages, 82 s boot; Clara 93x and 68x, 49 retries per 100 passages, 79 s boot. The Virgin and the Gipsy (3.4 hours, English): Rupert 106x and 103x, 4 retries per 100 passages; Imogen 90x and 89x, 47 retries per 100 passages. Cuentos de la selva (1.9 hours, Spanish): Mateo 71x and 70x, 57 retries per 100 passages; Clara 70x and 70x, 57 retries per 100 passages. The Gift of the Magi (1.3 hours, English): Rupert 97x and 92x, 3 retries per 100 passages; Imogen 58x and 56x, 53 retries per 100 passages. Leyendas (1.2 hours, Spanish): Mateo 53x and 52x, 45 retries per 100 passages; Clara 49x and 48x, 57 retries per 100 passages. The Canterville Ghost (1.2 hours, English): Rupert 86x and 76x, 5 retries per 100 passages; Imogen 52x and 51x, 38 retries per 100 passages.">
+  <title>Speed of 16 audiobook renders on half an RTX PRO 6000, as a multiple of real time: synthesis alone, then the whole job. Witch Wood (11.3 hours, English): Rupert 144x and 103x, 4 retries per 100 passages, 83 s boot; Imogen 111x and 86x, 39 retries per 100 passages, 81 s boot. Dulce dueño (7.7 hours, Spanish): Mateo 94x and 71x, 52 retries per 100 passages, 82 s boot; Clara 100x and 73x, 42 retries per 100 passages, 80 s boot. Nazarín (6.8 hours, Spanish): Mateo 94x and 68x, 51 retries per 100 passages, 82 s boot; Clara 93x and 68x, 49 retries per 100 passages, 79 s boot. The Virgin and the Gipsy (3.4 hours, English): Rupert 106x and 103x, 4 retries per 100 passages; Imogen 90x and 89x, 47 retries per 100 passages. Cuentos de la selva (1.9 hours, Spanish): Mateo 71x and 70x, 57 retries per 100 passages; Clara 70x and 70x, 57 retries per 100 passages. The Gift of the Magi (1.3 hours, English): Rupert 97x and 92x, 3 retries per 100 passages; Imogen 58x and 56x, 53 retries per 100 passages. Leyendas (1.2 hours, Spanish): Mateo 53x and 52x, 45 retries per 100 passages; Clara 49x and 48x, 57 retries per 100 passages. The Canterville Ghost (1.2 hours, English): Rupert 86x and 76x, 5 retries per 100 passages; Imogen 52x and 51x, 38 retries per 100 passages.</title>
+  <style>text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif; }</style>
+  <line x1="250.0" y1="38.0" x2="250.0" y2="648.0" stroke="#656c76" stroke-width="1" />
+  <text x="250.0" y="665.0" font-size="11.5" font-weight="500" fill="#9198a1" text-anchor="middle">0×</text>
+  <line x1="396.7" y1="38.0" x2="396.7" y2="648.0" stroke="#262c34" stroke-width="1" />
+  <text x="396.7" y="665.0" font-size="11.5" font-weight="500" fill="#9198a1" text-anchor="middle">50×</text>
+  <line x1="543.3" y1="38.0" x2="543.3" y2="648.0" stroke="#262c34" stroke-width="1" />
+  <text x="543.3" y="665.0" font-size="11.5" font-weight="500" fill="#9198a1" text-anchor="middle">100×</text>
+  <line x1="690.0" y1="38.0" x2="690.0" y2="648.0" stroke="#262c34" stroke-width="1" />
+  <text x="690.0" y="665.0" font-size="11.5" font-weight="500" fill="#9198a1" text-anchor="middle">150×</text>
+  <rect x="250" y="3" width="12" height="12" rx="3" fill="#2ea06d" />
+  <text x="268.0" y="13.5" font-size="12.5" font-weight="600" fill="#e6edf3">Synthesis</text>
+  <rect x="350" y="3" width="12" height="12" rx="3" fill="#c4922a" />
+  <text x="368.0" y="13.5" font-size="12.5" font-weight="600" fill="#e6edf3">Whole job</text>
+  <text x="816.0" y="13.5" font-size="11.5" font-weight="600" fill="#9198a1" text-anchor="end">Retries per</text>
+  <text x="816.0" y="28.0" font-size="11.5" font-weight="600" fill="#9198a1" text-anchor="end">100 passages</text>
+  <text x="894.0" y="13.5" font-size="11.5" font-weight="600" fill="#9198a1" text-anchor="end">Boot</text>
+  <text x="0.0" y="63.0" font-size="13.5" font-weight="700" fill="#e6edf3">Witch Wood</text>
+  <text x="0.0" y="80.0" font-size="11.5" font-weight="500" fill="#9198a1">11.3 hours, English</text>
+  <text x="240.0" y="63.0" font-size="12.5" font-weight="600" fill="#e6edf3" text-anchor="end">Rupert</text>
+  <path d="M250.0,46.0 H668.9 Q672.9,46.0 672.9,50.0 V54.0 Q672.9,58.0 668.9,58.0 H250.0 Z" fill="#2ea06d" />
+  <path d="M250.0,60.0 H548.5 Q552.5,60.0 552.5,64.0 V68.0 Q552.5,72.0 548.5,72.0 H250.0 Z" fill="#c4922a" />
+  <text x="678.9" y="56.0" font-size="11.5" font-weight="700" fill="#e6edf3">144×</text>
+  <text x="558.5" y="70.0" font-size="11.5" font-weight="500" fill="#e6edf3">103×</text>
+  <text x="816.0" y="63.0" font-size="12.5" font-weight="600" fill="#e6edf3" text-anchor="end">4</text>
+  <text x="894.0" y="63.0" font-size="12.5" font-weight="600" fill="#e6edf3" text-anchor="end">83 s</text>
+  <text x="240.0" y="97.0" font-size="12.5" font-weight="600" fill="#e6edf3" text-anchor="end">Imogen</text>
+  <path d="M250.0,80.0 H571.1 Q575.1,80.0 575.1,84.0 V88.0 Q575.1,92.0 571.1,92.0 H250.0 Z" fill="#2ea06d" />
+  <path d="M250.0,94.0 H498.7 Q502.7,94.0 502.7,98.0 V102.0 Q502.7,106.0 498.7,106.0 H250.0 Z" fill="#c4922a" />
+  <text x="581.1" y="90.0" font-size="11.5" font-weight="700" fill="#e6edf3">111×</text>
+  <text x="508.7" y="104.0" font-size="11.5" font-weight="500" fill="#e6edf3">86×</text>
+  <text x="816.0" y="97.0" font-size="12.5" font-weight="600" fill="#e6edf3" text-anchor="end">39</text>
+  <text x="894.0" y="97.0" font-size="12.5" font-weight="600" fill="#e6edf3" text-anchor="end">81 s</text>
+  <line x1="0" y1="115.0" x2="896" y2="115.0" stroke="#262c34" stroke-width="1" />
+  <text x="0.0" y="139.0" font-size="13.5" font-weight="700" fill="#e6edf3">Dulce dueño</text>
+  <text x="0.0" y="156.0" font-size="11.5" font-weight="500" fill="#9198a1">7.7 hours, Spanish</text>
+  <text x="240.0" y="139.0" font-size="12.5" font-weight="600" fill="#e6edf3" text-anchor="end">Mateo</text>
+  <path d="M250.0,122.0 H521.1 Q525.1,122.0 525.1,126.0 V130.0 Q525.1,134.0 521.1,134.0 H250.0 Z" fill="#2ea06d" />
+  <path d="M250.0,136.0 H453.5 Q457.5,136.0 457.5,140.0 V144.0 Q457.5,148.0 453.5,148.0 H250.0 Z" fill="#c4922a" />
+  <text x="531.1" y="132.0" font-size="11.5" font-weight="700" fill="#e6edf3">94×</text>
+  <text x="463.5" y="146.0" font-size="11.5" font-weight="500" fill="#e6edf3">71×</text>
+  <text x="816.0" y="139.0" font-size="12.5" font-weight="600" fill="#e6edf3" text-anchor="end">52</text>
+  <text x="894.0" y="139.0" font-size="12.5" font-weight="600" fill="#e6edf3" text-anchor="end">82 s</text>
+  <text x="240.0" y="173.0" font-size="12.5" font-weight="600" fill="#e6edf3" text-anchor="end">Clara</text>
+  <path d="M250.0,156.0 H539.1 Q543.1,156.0 543.1,160.0 V164.0 Q543.1,168.0 539.1,168.0 H250.0 Z" fill="#2ea06d" />
+  <path d="M250.0,170.0 H461.2 Q465.2,170.0 465.2,174.0 V178.0 Q465.2,182.0 461.2,182.0 H250.0 Z" fill="#c4922a" />
+  <text x="549.1" y="166.0" font-size="11.5" font-weight="700" fill="#e6edf3">100×</text>
+  <text x="471.2" y="180.0" font-size="11.5" font-weight="500" fill="#e6edf3">73×</text>
+  <text x="816.0" y="173.0" font-size="12.5" font-weight="600" fill="#e6edf3" text-anchor="end">42</text>
+  <text x="894.0" y="173.0" font-size="12.5" font-weight="600" fill="#e6edf3" text-anchor="end">80 s</text>
+  <line x1="0" y1="191.0" x2="896" y2="191.0" stroke="#262c34" stroke-width="1" />
+  <text x="0.0" y="215.0" font-size="13.5" font-weight="700" fill="#e6edf3">Nazarín</text>
+  <text x="0.0" y="232.0" font-size="11.5" font-weight="500" fill="#9198a1">6.8 hours, Spanish</text>
+  <text x="240.0" y="215.0" font-size="12.5" font-weight="600" fill="#e6edf3" text-anchor="end">Mateo</text>
+  <path d="M250.0,198.0 H522.2 Q526.2,198.0 526.2,202.0 V206.0 Q526.2,210.0 522.2,210.0 H250.0 Z" fill="#2ea06d" />
+  <path d="M250.0,212.0 H445.9 Q449.9,212.0 449.9,216.0 V220.0 Q449.9,224.0 445.9,224.0 H250.0 Z" fill="#c4922a" />
+  <text x="532.2" y="208.0" font-size="11.5" font-weight="700" fill="#e6edf3">94×</text>
+  <text x="455.9" y="222.0" font-size="11.5" font-weight="500" fill="#e6edf3">68×</text>
+  <text x="816.0" y="215.0" font-size="12.5" font-weight="600" fill="#e6edf3" text-anchor="end">51</text>
+  <text x="894.0" y="215.0" font-size="12.5" font-weight="600" fill="#e6edf3" text-anchor="end">82 s</text>
+  <text x="240.0" y="249.0" font-size="12.5" font-weight="600" fill="#e6edf3" text-anchor="end">Clara</text>
+  <path d="M250.0,232.0 H519.5 Q523.5,232.0 523.5,236.0 V240.0 Q523.5,244.0 519.5,244.0 H250.0 Z" fill="#2ea06d" />
+  <path d="M250.0,246.0 H446.4 Q450.4,246.0 450.4,250.0 V254.0 Q450.4,258.0 446.4,258.0 H250.0 Z" fill="#c4922a" />
+  <text x="529.5" y="242.0" font-size="11.5" font-weight="700" fill="#e6edf3">93×</text>
+  <text x="456.4" y="256.0" font-size="11.5" font-weight="500" fill="#e6edf3">68×</text>
+  <text x="816.0" y="249.0" font-size="12.5" font-weight="600" fill="#e6edf3" text-anchor="end">49</text>
+  <text x="894.0" y="249.0" font-size="12.5" font-weight="600" fill="#e6edf3" text-anchor="end">79 s</text>
+  <line x1="0" y1="267.0" x2="896" y2="267.0" stroke="#262c34" stroke-width="1" />
+  <text x="0.0" y="291.0" font-size="13.5" font-weight="700" fill="#e6edf3">The Virgin and the Gipsy</text>
+  <text x="0.0" y="308.0" font-size="11.5" font-weight="500" fill="#9198a1">3.4 hours, English</text>
+  <text x="240.0" y="291.0" font-size="12.5" font-weight="600" fill="#e6edf3" text-anchor="end">Rupert</text>
+  <path d="M250.0,274.0 H557.0 Q561.0,274.0 561.0,278.0 V282.0 Q561.0,286.0 557.0,286.0 H250.0 Z" fill="#2ea06d" />
+  <path d="M250.0,288.0 H547.3 Q551.3,288.0 551.3,292.0 V296.0 Q551.3,300.0 547.3,300.0 H250.0 Z" fill="#c4922a" />
+  <text x="567.0" y="284.0" font-size="11.5" font-weight="700" fill="#e6edf3">106×</text>
+  <text x="557.3" y="298.0" font-size="11.5" font-weight="500" fill="#e6edf3">103×</text>
+  <text x="816.0" y="291.0" font-size="12.5" font-weight="600" fill="#e6edf3" text-anchor="end">4</text>
+  <text x="894.0" y="291.0" font-size="12.5" font-weight="600" fill="#9198a1" text-anchor="end">–</text>
+  <text x="240.0" y="325.0" font-size="12.5" font-weight="600" fill="#e6edf3" text-anchor="end">Imogen</text>
+  <path d="M250.0,308.0 H510.3 Q514.3,308.0 514.3,312.0 V316.0 Q514.3,320.0 510.3,320.0 H250.0 Z" fill="#2ea06d" />
+  <path d="M250.0,322.0 H505.9 Q509.9,322.0 509.9,326.0 V330.0 Q509.9,334.0 505.9,334.0 H250.0 Z" fill="#c4922a" />
+  <text x="520.3" y="318.0" font-size="11.5" font-weight="700" fill="#e6edf3">90×</text>
+  <text x="515.9" y="332.0" font-size="11.5" font-weight="500" fill="#e6edf3">89×</text>
+  <text x="816.0" y="325.0" font-size="12.5" font-weight="600" fill="#e6edf3" text-anchor="end">47</text>
+  <text x="894.0" y="325.0" font-size="12.5" font-weight="600" fill="#9198a1" text-anchor="end">–</text>
+  <line x1="0" y1="343.0" x2="896" y2="343.0" stroke="#262c34" stroke-width="1" />
+  <text x="0.0" y="367.0" font-size="13.5" font-weight="700" fill="#e6edf3">Cuentos de la selva</text>
+  <text x="0.0" y="384.0" font-size="11.5" font-weight="500" fill="#9198a1">1.9 hours, Spanish</text>
+  <text x="240.0" y="367.0" font-size="12.5" font-weight="600" fill="#e6edf3" text-anchor="end">Mateo</text>
+  <path d="M250.0,350.0 H453.0 Q457.0,350.0 457.0,354.0 V358.0 Q457.0,362.0 453.0,362.0 H250.0 Z" fill="#2ea06d" />
+  <path d="M250.0,364.0 H451.5 Q455.5,364.0 455.5,368.0 V372.0 Q455.5,376.0 451.5,376.0 H250.0 Z" fill="#c4922a" />
+  <text x="463.0" y="360.0" font-size="11.5" font-weight="700" fill="#e6edf3">71×</text>
+  <text x="461.5" y="374.0" font-size="11.5" font-weight="500" fill="#e6edf3">70×</text>
+  <text x="816.0" y="367.0" font-size="12.5" font-weight="600" fill="#e6edf3" text-anchor="end">57</text>
+  <text x="894.0" y="367.0" font-size="12.5" font-weight="600" fill="#9198a1" text-anchor="end">–</text>
+  <text x="240.0" y="401.0" font-size="12.5" font-weight="600" fill="#e6edf3" text-anchor="end">Clara</text>
+  <path d="M250.0,384.0 H452.4 Q456.4,384.0 456.4,388.0 V392.0 Q456.4,396.0 452.4,396.0 H250.0 Z" fill="#2ea06d" />
+  <path d="M250.0,398.0 H452.0 Q456.0,398.0 456.0,402.0 V406.0 Q456.0,410.0 452.0,410.0 H250.0 Z" fill="#c4922a" />
+  <text x="462.4" y="394.0" font-size="11.5" font-weight="700" fill="#e6edf3">70×</text>
+  <text x="462.0" y="408.0" font-size="11.5" font-weight="500" fill="#e6edf3">70×</text>
+  <text x="816.0" y="401.0" font-size="12.5" font-weight="600" fill="#e6edf3" text-anchor="end">57</text>
+  <text x="894.0" y="401.0" font-size="12.5" font-weight="600" fill="#9198a1" text-anchor="end">–</text>
+  <line x1="0" y1="419.0" x2="896" y2="419.0" stroke="#262c34" stroke-width="1" />
+  <text x="0.0" y="443.0" font-size="13.5" font-weight="700" fill="#e6edf3">The Gift of the Magi</text>
+  <text x="0.0" y="460.0" font-size="11.5" font-weight="500" fill="#9198a1">1.3 hours, English</text>
+  <text x="240.0" y="443.0" font-size="12.5" font-weight="600" fill="#e6edf3" text-anchor="end">Rupert</text>
+  <path d="M250.0,426.0 H529.8 Q533.8,426.0 533.8,430.0 V434.0 Q533.8,438.0 529.8,438.0 H250.0 Z" fill="#2ea06d" />
+  <path d="M250.0,440.0 H515.0 Q519.0,440.0 519.0,444.0 V448.0 Q519.0,452.0 515.0,452.0 H250.0 Z" fill="#c4922a" />
+  <text x="539.8" y="436.0" font-size="11.5" font-weight="700" fill="#e6edf3">97×</text>
+  <text x="525.0" y="450.0" font-size="11.5" font-weight="500" fill="#e6edf3">92×</text>
+  <text x="816.0" y="443.0" font-size="12.5" font-weight="600" fill="#e6edf3" text-anchor="end">3</text>
+  <text x="894.0" y="443.0" font-size="12.5" font-weight="600" fill="#9198a1" text-anchor="end">–</text>
+  <text x="240.0" y="477.0" font-size="12.5" font-weight="600" fill="#e6edf3" text-anchor="end">Imogen</text>
+  <path d="M250.0,460.0 H417.5 Q421.5,460.0 421.5,464.0 V468.0 Q421.5,472.0 417.5,472.0 H250.0 Z" fill="#2ea06d" />
+  <path d="M250.0,474.0 H408.9 Q412.9,474.0 412.9,478.0 V482.0 Q412.9,486.0 408.9,486.0 H250.0 Z" fill="#c4922a" />
+  <text x="427.5" y="470.0" font-size="11.5" font-weight="700" fill="#e6edf3">58×</text>
+  <text x="418.9" y="484.0" font-size="11.5" font-weight="500" fill="#e6edf3">56×</text>
+  <text x="816.0" y="477.0" font-size="12.5" font-weight="600" fill="#e6edf3" text-anchor="end">53</text>
+  <text x="894.0" y="477.0" font-size="12.5" font-weight="600" fill="#9198a1" text-anchor="end">–</text>
+  <line x1="0" y1="495.0" x2="896" y2="495.0" stroke="#262c34" stroke-width="1" />
+  <text x="0.0" y="519.0" font-size="13.5" font-weight="700" fill="#e6edf3">Leyendas</text>
+  <text x="0.0" y="536.0" font-size="11.5" font-weight="500" fill="#9198a1">1.2 hours, Spanish</text>
+  <text x="240.0" y="519.0" font-size="12.5" font-weight="600" fill="#e6edf3" text-anchor="end">Mateo</text>
+  <path d="M250.0,502.0 H402.4 Q406.4,502.0 406.4,506.0 V510.0 Q406.4,514.0 402.4,514.0 H250.0 Z" fill="#2ea06d" />
+  <path d="M250.0,516.0 H399.7 Q403.7,516.0 403.7,520.0 V524.0 Q403.7,528.0 399.7,528.0 H250.0 Z" fill="#c4922a" />
+  <text x="412.4" y="512.0" font-size="11.5" font-weight="700" fill="#e6edf3">53×</text>
+  <text x="409.7" y="526.0" font-size="11.5" font-weight="500" fill="#e6edf3">52×</text>
+  <text x="816.0" y="519.0" font-size="12.5" font-weight="600" fill="#e6edf3" text-anchor="end">45</text>
+  <text x="894.0" y="519.0" font-size="12.5" font-weight="600" fill="#9198a1" text-anchor="end">–</text>
+  <text x="240.0" y="553.0" font-size="12.5" font-weight="600" fill="#e6edf3" text-anchor="end">Clara</text>
+  <path d="M250.0,536.0 H389.4 Q393.4,536.0 393.4,540.0 V544.0 Q393.4,548.0 389.4,548.0 H250.0 Z" fill="#2ea06d" />
+  <path d="M250.0,550.0 H386.4 Q390.4,550.0 390.4,554.0 V558.0 Q390.4,562.0 386.4,562.0 H250.0 Z" fill="#c4922a" />
+  <text x="399.4" y="546.0" font-size="11.5" font-weight="700" fill="#e6edf3">49×</text>
+  <text x="396.4" y="560.0" font-size="11.5" font-weight="500" fill="#e6edf3">48×</text>
+  <text x="816.0" y="553.0" font-size="12.5" font-weight="600" fill="#e6edf3" text-anchor="end">57</text>
+  <text x="894.0" y="553.0" font-size="12.5" font-weight="600" fill="#9198a1" text-anchor="end">–</text>
+  <line x1="0" y1="571.0" x2="896" y2="571.0" stroke="#262c34" stroke-width="1" />
+  <text x="0.0" y="595.0" font-size="13.5" font-weight="700" fill="#e6edf3">The Canterville Ghost</text>
+  <text x="0.0" y="612.0" font-size="11.5" font-weight="500" fill="#9198a1">1.2 hours, English</text>
+  <text x="240.0" y="595.0" font-size="12.5" font-weight="600" fill="#e6edf3" text-anchor="end">Rupert</text>
+  <path d="M250.0,578.0 H497.7 Q501.7,578.0 501.7,582.0 V586.0 Q501.7,590.0 497.7,590.0 H250.0 Z" fill="#2ea06d" />
+  <path d="M250.0,592.0 H468.8 Q472.8,592.0 472.8,596.0 V600.0 Q472.8,604.0 468.8,604.0 H250.0 Z" fill="#c4922a" />
+  <text x="507.7" y="588.0" font-size="11.5" font-weight="700" fill="#e6edf3">86×</text>
+  <text x="478.8" y="602.0" font-size="11.5" font-weight="500" fill="#e6edf3">76×</text>
+  <text x="816.0" y="595.0" font-size="12.5" font-weight="600" fill="#e6edf3" text-anchor="end">5</text>
+  <text x="894.0" y="595.0" font-size="12.5" font-weight="600" fill="#9198a1" text-anchor="end">–</text>
+  <text x="240.0" y="629.0" font-size="12.5" font-weight="600" fill="#e6edf3" text-anchor="end">Imogen</text>
+  <path d="M250.0,612.0 H399.6 Q403.6,612.0 403.6,616.0 V620.0 Q403.6,624.0 399.6,624.0 H250.0 Z" fill="#2ea06d" />
+  <path d="M250.0,626.0 H396.3 Q400.3,626.0 400.3,630.0 V634.0 Q400.3,638.0 396.3,638.0 H250.0 Z" fill="#c4922a" />
+  <text x="409.6" y="622.0" font-size="11.5" font-weight="700" fill="#e6edf3">52×</text>
+  <text x="406.3" y="636.0" font-size="11.5" font-weight="500" fill="#e6edf3">51×</text>
+  <text x="816.0" y="629.0" font-size="12.5" font-weight="600" fill="#e6edf3" text-anchor="end">38</text>
+  <text x="894.0" y="629.0" font-size="12.5" font-weight="600" fill="#9198a1" text-anchor="end">–</text>
+</svg>
