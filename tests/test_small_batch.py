@@ -305,6 +305,47 @@ def test_vocoder_retries_once_after_running_out_of_memory(monkeypatch):
         dec.decode_batch(clips)
 
 
+def test_lm_capture_waits_for_a_vocoder_capture(monkeypatch):
+    """CUDA refuses the LM's device-wide synchronize while the vocoder thread is capturing a graph."""
+    capturing, synced_while_capturing = threading.Event(), []
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda dev: synced_while_capturing.append(capturing.is_set()))
+
+    class Graph:
+        def capture_begin(self, **kw):
+            capturing.set()
+
+        def capture_end(self):
+            capturing.clear()
+
+        def replay(self):
+            pass
+
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", Graph)
+    started = threading.Event()
+
+    def decode_trunk(codes):
+        if capturing.is_set():
+            started.set()
+            time.sleep(0.2)
+        return codes
+
+    dec = FastZacDecoder.__new__(FastZacDecoder)
+    dec._trunk_graphs, dec._eager_seen, dec._max_graphs, dec._graph_pool = {}, {(1, 64)}, 1, None
+    dec.max_batch_frames, dec.model = 768, SimpleNamespace(decode_trunk=decode_trunk)
+    vocoder = threading.Thread(target=dec._decode_trunk_graphed, args=(torch.zeros(1, N_CODEBOOKS, 64),))
+    vocoder.start()
+    assert started.wait(5)
+
+    blm = OfflineBatchLM.__new__(OfflineBatchLM)
+    blm.device, blm._set_dry_decode_inputs = None, lambda lo, hi: None
+    for name in ("tokens", "pos", "slots", "seqused", "pages", "done", "gen_step", "eos_end"):
+        setattr(blm, f"dec_{name}", torch.zeros(4))
+    with blm._dry_rows(4):
+        pass
+    vocoder.join()
+    assert dec._trunk_graphs and synced_while_capturing == [False, False]
+
+
 def test_pruning_mask_and_physical_checkpoint_slice(tmp_path: Path):
     """Verify build_pruning_mask, physical NVFP4 slicing, router_bias masking, and remap bijection."""
     from safetensors.torch import load_file, save_file

@@ -450,7 +450,7 @@ class BatchEngine:
         self.load_zac_s = time.monotonic() - t_zac0
 
         t_w0 = time.monotonic()
-        self.blm.warmup_and_capture(lazy_drain=lazy_drain)
+        self.blm.warmup_and_capture((self.burst_steps, self.drain_burst_steps), lazy_drain=lazy_drain)
         self.warmup_s = time.monotonic() - t_w0
         self._voc_warmed = False
 
@@ -464,6 +464,11 @@ class BatchEngine:
         from zonos3 import safetensors
 
         safetensors.close_readers()
+
+    @property
+    def drain_burst_steps(self) -> int:
+        """Burst length once the queue is empty: rows that finish early then idle for less time."""
+        return min(self.burst_steps, 4)
 
     @staticmethod
     def _make_voice_key(voice: str | None, ref_text: str | None, instructions: str | None) -> tuple:
@@ -927,7 +932,7 @@ class BatchEngine:
                     break
 
                 # (b) Run a K-step GPU burst (single CUDA graph launch; shrink to 4 steps in drain tail)
-                step_k = self.burst_steps if pending else min(self.burst_steps, 4)
+                step_k = self.burst_steps if pending else self.drain_burst_steps
                 td0 = time.monotonic()
                 try:
                     done_l, eos_l = blm.run_burst(step_k)

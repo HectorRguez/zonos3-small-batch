@@ -20,12 +20,17 @@ import logging
 import math
 import os
 import re
+import threading
 from dataclasses import replace
 from pathlib import Path
 
 import torch
 
 log = logging.getLogger(__name__)
+
+# Held for every CUDA graph capture and device-wide synchronize: the LM and the vocoder capture on their own threads,
+# and CUDA refuses a device-wide synchronize while any stream is capturing.
+CAPTURE_LOCK = threading.Lock()
 
 # Padded clip lengths in frames
 VOCODER_LENGTH_BUCKETS = (64, 96, 128, 192, 256, 320, 384, 512, 768, 1024)
@@ -164,9 +169,9 @@ class FastZacDecoder:
         self._graph_pool = torch.cuda.graph_pool_handle()
         self._trunk_graphs: dict[tuple[int, int], tuple[torch.cuda.CUDAGraph, torch.Tensor, torch.Tensor]] = {}
         self._eager_seen: set[tuple[int, int]] = set()
-        # Cap cached vocoder graphs conservatively on 32 GB GPUs to keep static output pool small
         total_b = torch.cuda.get_device_properties(self.device).total_memory
-        self._max_graphs = 8 if total_b < 40 * (1 << 30) else 24
+        # On a 32 GB card the graphs bring no speed and hold memory that the LM needs
+        self._max_graphs = 0 if total_b < 40 * (1 << 30) else 24
 
     @classmethod
     def from_variant(
@@ -207,11 +212,12 @@ class FastZacDecoder:
             try:
                 static_in = batch_codes.clone()
                 g = torch.cuda.CUDAGraph()
-                g.capture_begin(pool=self._graph_pool, capture_error_mode="thread_local")
-                try:
-                    static_out = self.model.decode_trunk(static_in)
-                finally:
-                    g.capture_end()
+                with CAPTURE_LOCK:
+                    g.capture_begin(pool=self._graph_pool, capture_error_mode="thread_local")
+                    try:
+                        static_out = self.model.decode_trunk(static_in)
+                    finally:
+                        g.capture_end()
                 self._trunk_graphs[key] = (g, static_in, static_out)
                 g.replay()
                 return static_out
@@ -261,7 +267,8 @@ class FastZacDecoder:
                     if pcms is None:
                         # The LM's stream caches freed blocks that this stream cannot reuse; hand them back
                         log.warning("Vocoder ran out of GPU memory; emptying the allocator cache and retrying")
-                        torch.cuda.empty_cache()
+                        with CAPTURE_LOCK:
+                            torch.cuda.empty_cache()
                         pcms = self._decode_group(group, t_pad, as_pcm16)
                     for i, pcm in zip(g, pcms):
                         results[i] = pcm

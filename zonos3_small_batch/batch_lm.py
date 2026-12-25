@@ -22,6 +22,7 @@ from typing import Iterator, Sequence
 import torch
 
 from .batch_sampler import AUDIO_PAD, N_CODEBOOKS, TEXT_PAD, advance_step, prep_step_controls, unshear_gpu_codes
+from .codec_fast import CAPTURE_LOCK
 
 PAGE = 128
 AUDIO = "audio"
@@ -384,15 +385,16 @@ class OfflineBatchLM:
                 self.dec_done, self.dec_gen_step, self.dec_eos_end,
             )
         ]
-        saved = [t.clone() for t in rows]
-        self._set_dry_decode_inputs(0, b)
-        torch.cuda.synchronize(self.device)
-        try:
-            yield
-        finally:
-            for t, old in zip(rows, saved):
-                t.copy_(old)
+        with CAPTURE_LOCK:
+            saved = [t.clone() for t in rows]
+            self._set_dry_decode_inputs(0, b)
             torch.cuda.synchronize(self.device)
+            try:
+                yield
+            finally:
+                for t, old in zip(rows, saved):
+                    t.copy_(old)
+                torch.cuda.synchronize(self.device)
 
     @torch.inference_mode()
     def _capture_bucket(self, b: int, *, warm_iters: int = 1) -> None:
@@ -441,13 +443,19 @@ class OfflineBatchLM:
         self._status_dev[1, :b] = self.dec_eos_end[:b]
 
     @torch.inference_mode()
-    def warmup_and_capture(self, *, lazy_drain: bool = False) -> None:
-        """Capture the step graph of every bucket, or only of the largest one with `lazy_drain`."""
+    def warmup_and_capture(self, burst_sizes: Sequence[int] = (), *, lazy_drain: bool = False) -> None:
+        """Capture the step graph of every bucket, or only of the largest one with `lazy_drain`.
+
+        Also captures the largest bucket's burst graph for each of `burst_sizes`, while the card still has free memory.
+        """
         with torch.cuda.device(self.device):
             # Largest bucket first, so the shared pool grows once
             to_capture = [self.buckets[-1]] if lazy_drain else list(reversed(self.buckets))
             for idx_b, b in enumerate(to_capture):
                 self._capture_bucket(b, warm_iters=2 if idx_b == 0 else 1)
+            for k_steps in burst_sizes:
+                if k_steps > 1:
+                    self._capture_burst(self.max_bucket, k_steps)
 
     def _set_dry_decode_inputs(self, lo: int, hi: int) -> None:
         """Make rows [lo, hi) padding: finished rows of the scratch slot."""
