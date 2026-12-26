@@ -20,9 +20,9 @@ https://github.com/user-attachments/assets/52a46d1d-6087-48df-b425-39f1598fc2b6
 
 <p>
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/throughput-dark.svg?v=4" />
-    <source media="(prefers-color-scheme: light)" srcset="assets/throughput-light.svg?v=4" />
-    <img alt="Synthesis speed on the 1-hour excerpt as a multiple of real time (NVFP4). Full 61B (NVFP4): H100, 94 GB, batch 384: 404x; RTX PRO 6000, 96 GB, batch 256: 231x; RTX 5090, 32 GB: does not fit in 32 GB. Pruned 42.5B (NVFP4): H100, 94 GB, batch 384: 403x; RTX PRO 6000, 96 GB, batch 256: 233x; RTX 5090, 32 GB, batch 80: 169x." src="assets/throughput-light.svg?v=4" width="100%" />
+    <source media="(prefers-color-scheme: dark)" srcset="assets/throughput-dark.svg?v=5" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/throughput-light.svg?v=5" />
+    <img alt="Synthesis speed on a 10-hour job as a multiple of real time (NVFP4). Full 61B (NVFP4): H100, 94 GB, batch 1024: 729x; RTX PRO 6000, 96 GB, batch 512: 346x; RTX 5090, 32 GB: does not fit in 32 GB. Pruned 42.5B (NVFP4): H100, 94 GB, batch 1024: 731x; RTX PRO 6000, 96 GB, batch 512: 347x; RTX 5090, 32 GB, batch 80: 166x." src="assets/throughput-light.svg?v=5" width="100%" />
   </picture>
 </p>
 
@@ -33,8 +33,10 @@ You need Linux, NVIDIA driver 570 or newer, about 35 GB of disk and one of these
 | GPU | Pruned 42.5B (NVFP4) | Full 61B (NVFP4) |
 |---|---|---|
 | RTX 5090, 32 GB | `--batch 80` | — |
-| RTX PRO 6000, 96 GB | `--batch 256` | `--batch 256` |
-| H100, 94 GB | `--batch 384` | `--batch 384` |
+| RTX PRO 6000, 96 GB | `--batch 512` | `--batch 512` |
+| H100, 94 GB | `--batch 1024 --kv-pages 5632` | `--batch 1024 --kv-pages 5632` |
+
+`--kv-pages` caps the KV cache. Without it, a batch of 1024 can run out of memory.
 
 Write one passage per line in `requests.jsonl`. The `id` names the output file and `seed` is optional:
 
@@ -64,9 +66,9 @@ Each passage becomes `out/<id>.wav` (44.1 kHz mono, 16-bit). One JSON line per f
 
 <p>
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/architecture-dark.svg?v=1" />
-    <source media="(prefers-color-scheme: light)" srcset="assets/architecture-light.svg?v=1" />
-    <img alt="Pipeline. The CPU reads passages from a JSONL file, normalizes, tokenizes and sorts them. The GPU admits them into free slots by restoring the shared narrator prefix, decodes all slots together in bursts of 8 steps, refills finished slots, and turns finished passages into audio with the vocoder on a second CUDA stream. The CPU writes one WAV file per passage." src="assets/architecture-light.svg?v=1" width="100%" />
+    <source media="(prefers-color-scheme: dark)" srcset="assets/architecture-dark.svg?v=2" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/architecture-light.svg?v=2" />
+    <img alt="Pipeline. The CPU reads passages from a JSONL file, normalizes, tokenizes and sorts them. The GPU admits them into free slots by restoring the shared narrator prefix, decodes all slots together in bursts of 8 steps, refills finished slots, and turns finished passages into audio with the vocoder on a second CUDA stream. The CPU writes one WAV file per passage." src="assets/architecture-light.svg?v=2" width="100%" />
   </picture>
 </p>
 
