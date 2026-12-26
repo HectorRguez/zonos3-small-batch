@@ -192,8 +192,9 @@ class FastZacDecoder:
         self._trunk_graphs: dict[tuple[int, int], tuple[torch.cuda.CUDAGraph, torch.Tensor, torch.Tensor]] = {}
         self._eager_seen: set[tuple[int, int]] = set()
         total_b = torch.cuda.get_device_properties(self.device).total_memory
-        # On a 32 GB card the graphs bring no speed and hold memory that the LM needs
-        self._max_graphs = 0 if total_b < 40 * (1 << 30) else 24
+        # On a 32 GB card the graphs bring no speed and hold memory that the LM needs;
+        # on 48 GB+ cards cap the 80-layer full_mr graph pool so VRAM headroom stays wide.
+        self._max_graphs = 0 if total_b < 40 * (1 << 30) else (8 if sum(self.layer_counts) > 20 else 24)
 
     @classmethod
     def from_variant(
@@ -321,9 +322,12 @@ class FastZacDecoder:
         slices: list[torch.Tensor] = [None] * len(clips)
         for flen, rows in by_exact.items():
             eff_len = flen + ctx
-            wave = self.model.synthesize(hidden[rows, :, : eff_len * steps_per_frame]) * self.headroom_gain
-            for sub_r, row in enumerate(rows):
-                slices[row] = wave[sub_r, trim_samples:] if trim_samples else wave[sub_r]
+            # Chunk iSTFT synthesis to bound F.fold peak workspace when many clips share one length
+            for s in range(0, len(rows), 4):
+                sub_rows = rows[s : s + 4]
+                wave = self.model.synthesize(hidden[sub_rows, :, : eff_len * steps_per_frame]) * self.headroom_gain
+                for sub_r, row in enumerate(sub_rows):
+                    slices[row] = wave[sub_r, trim_samples:] if trim_samples else wave[sub_r]
 
         packed = torch.cat(slices)
         if as_pcm16:

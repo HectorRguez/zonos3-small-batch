@@ -291,7 +291,7 @@ def auto_kv_pages(
     gib = 1 << 30
     if reserve_gib is None:
         reserve_gib = 2.1 if (free_bytes / gib) < 40.0 else 5.0
-    zac_gib = 0.45 if zac_variant in ("keep2", "keep2_plain") else 2.1
+    zac_gib = 0.45 if zac_variant in ("keep2", "keep2_plain") else (2.5 if (free_bytes / gib) < 40.0 else 4.0)
     n_gdn = len(cfg.gdn_layers)
     state_b = 2 if gdn_dtype in ("fp16", "bf16") else 4
     gdn_per_slot_b = n_gdn * (cfg.gdn_v_heads * cfg.gdn_head_dim * cfg.gdn_head_dim * state_b + 4 * cfg.gdn_conv_dim * 2)
@@ -408,6 +408,9 @@ class BatchEngine:
             # Keep prefill & vocoder workspaces compact on 32 GB cards to maximize batch size & KV pages
             max_prefill_rows = min(max_prefill_rows, 1024)
             vocoder_batch_frames = min(vocoder_batch_frames, 768)
+        elif zac_variant not in ("keep2", "keep2_plain"):
+            # 80-layer full_mr has 8x deeper trunk activations; 2048 frames (~136 s) keeps VRAM headroom wide at >350x RT
+            vocoder_batch_frames = min(vocoder_batch_frames, 2048)
         if kv_pages is None:
             files = [self.artifact / name for name in (EXPERT_FILES[precision], "lm_dense.safetensors")]
             kv_pages = auto_kv_pages(
