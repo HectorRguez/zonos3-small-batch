@@ -1,8 +1,10 @@
 # zonos3-small-batch
 
-A fast offline batch engine for [ZONOS3-Small-TTS-Pruned-42B-NVFP4](https://huggingface.co/HectorRguez/ZONOS3-Small-TTS-Pruned-42B-NVFP4), a speech-only cut of Zyphra's [ZONOS3-Small](https://huggingface.co/Zyphra/ZONOS3-Small) that fits a 32 GB GPU such as an RTX 5090. Give it a JSONL file of passages and a reference voice, and it writes one WAV per passage. It is built for audiobooks, courses, long articles and speech datasets, where total throughput matters and time to first audio does not.
+A fast offline batch engine for [ZONOS3-Small-TTS-Pruned-42B-NVFP4](https://huggingface.co/HectorRguez/ZONOS3-Small-TTS-Pruned-42B-NVFP4), a speech-only cut of Zyphra's [ZONOS3-Small](https://huggingface.co/Zyphra/ZONOS3-Small) that fits a 32 GB GPU such as an RTX 5090.
 
-The pruned NVFP4 checkpoint on Hugging Face drops the experts that only chat and transcription use, shrinking the model from 61B parameters to 42.5B and the weights from 34.7 to 24.8 GiB so it runs comfortably on 32 GB cards. The experts that stay are bit-for-bit Zyphra's. On 361 passages of *Moby-Dick* with the same seeds, word error rate was 4.90% against 5.05% for the full model, and UTMOS naturalness was 4.35 for both.
+It is built for audiobooks, courses, long articles and speech datasets, where total throughput matters and time to first audio does not.
+
+The pruned NVFP4 checkpoint on Hugging Face drops the experts that only chat and transcription use, shrinking the model from 61B parameters to 42.5B and the weights from 34.7 to 24.8 GiB so it runs comfortably on 32 GB cards.
 
 ## Samples
 
