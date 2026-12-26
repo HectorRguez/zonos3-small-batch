@@ -8,8 +8,6 @@ The pruned NVFP4 checkpoint on Hugging Face drops the experts that only chat and
 
 ## Samples
 
-25-second excerpts from full public-domain audiobooks rendered with this engine and [ZONOS3-Small-TTS-Pruned-42B-NVFP4](https://huggingface.co/HectorRguez/ZONOS3-Small-TTS-Pruned-42B-NVFP4) (`keep2` vocoder):
-
 **The Canterville Ghost** — Rupert (English UK)
 
 https://github.com/user-attachments/assets/b3c1a531-7018-4594-a0d8-5399e528c3fb
