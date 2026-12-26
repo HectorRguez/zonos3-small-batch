@@ -2,7 +2,7 @@
 
 A fast offline batch engine for [ZONOS3-Small-TTS-Pruned-42B-NVFP4](https://huggingface.co/HectorRguez/ZONOS3-Small-TTS-Pruned-42B-NVFP4), a speech-only cut of Zyphra's [ZONOS3-Small](https://huggingface.co/Zyphra/ZONOS3-Small) that fits a 32 GB GPU such as an RTX 5090. Give it a JSONL file of passages and a reference voice, and it writes one WAV per passage. It is built for audiobooks, courses, long articles and speech datasets, where total throughput matters and time to first audio does not.
 
-The pruned NVFP4 checkpoint on Hugging Face drops the experts that only chat and transcription use, shrinking the model from 61B parameters to 42.5B and the weights from 34.7 to 24.8 GiB so it runs comfortably on 32 GB and 48 GB cards. The experts that stay are bit-for-bit Zyphra's. On 361 passages of *Moby-Dick* with the same seeds, word error rate was 4.90% against 5.05% for the full model, and UTMOS naturalness was 4.35 for both.
+The pruned NVFP4 checkpoint on Hugging Face drops the experts that only chat and transcription use, shrinking the model from 61B parameters to 42.5B and the weights from 34.7 to 24.8 GiB so it runs comfortably on 32 GB cards. The experts that stay are bit-for-bit Zyphra's. On 361 passages of *Moby-Dick* with the same seeds, word error rate was 4.90% against 5.05% for the full model, and UTMOS naturalness was 4.35 for both.
 
 ## Samples
 
@@ -28,13 +28,13 @@ https://github.com/user-attachments/assets/52a46d1d-6087-48df-b425-39f1598fc2b6
 
 <p>
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/throughput-dark.svg?v=3" />
-    <source media="(prefers-color-scheme: light)" srcset="assets/throughput-light.svg?v=3" />
-    <img alt="Synthesis speed on the 1-hour excerpt as a multiple of real time. Full 61B weights: H100, 94 GB, batch 384: 404x; Half an RTX PRO 6000, 48 GB, batch 80: 105x; RTX 5090, 32 GB: does not fit in 32 GB. Pruned 42.5B weights: H100, 94 GB, batch 384: 403x; Half an RTX PRO 6000, 48 GB, batch 192: 139x; RTX 5090, 32 GB, batch 80: 169x." src="assets/throughput-light.svg?v=3" width="100%" />
+    <source media="(prefers-color-scheme: dark)" srcset="assets/throughput-dark.svg?v=4" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/throughput-light.svg?v=4" />
+    <img alt="Synthesis speed on the 1-hour excerpt as a multiple of real time (NVFP4). Full 61B (NVFP4): H100, 94 GB, batch 384: 404x; RTX PRO 6000, 96 GB, batch 256: 231x; RTX 5090, 32 GB: does not fit in 32 GB. Pruned 42.5B (NVFP4): H100, 94 GB, batch 384: 403x; RTX PRO 6000, 96 GB, batch 256: 233x; RTX 5090, 32 GB, batch 80: 169x." src="assets/throughput-light.svg?v=4" width="100%" />
   </picture>
 </p>
 
-<sub>Multiples of real time on the same 1-hour *Moby-Dick* excerpt (361 passages, `keep2` vocoder), for synthesis only: loading the model is not included. On the H100 NVL (94 GB), both checkpoints hit ~403–404× at batch 384 while the pruned weights use 10 GiB less VRAM (57.3 vs 67.4 GiB). On the 48 GB half RTX PRO 6000 (`2g.48gb` MIG slice on Cloud Run), pruning frees enough VRAM to raise the batch from 80 to 192, lifting throughput from 105× to 139× (+32%). On the 32 GB RTX 5090, the full 34.7 GiB weights do not fit, while the pruned weights run at 169× (median of four runs, 165× to 177×).</sub>
+<sub>Multiples of real time on the same 1-hour *Moby-Dick* excerpt (361 passages, NVFP4 weights, `keep2` vocoder), for synthesis only: loading the model is not included. On the H100 NVL (94 GB) and RTX PRO 6000 Workstation Edition (96 GB), pruned and full NVFP4 weights match in speed (~403–404× and ~231–233×) while pruning saves ~10 GiB of VRAM. On the 32 GB RTX 5090, the full 34.7 GiB weights do not fit, while the pruned NVFP4 weights run at 169× (median of four runs, 165× to 177×).</sub>
 
 Longer jobs run faster because the batch stays full for more of the run.
 
@@ -42,11 +42,11 @@ Longer jobs run faster because the batch stays full for more of the run.
 
 You need Linux, NVIDIA driver 570 or newer, about 35 GB of disk and one of these:
 
-| GPU | Pruned 42.5B | Full 61B |
+| GPU | Pruned 42.5B (NVFP4) | Full 61B (NVFP4) |
 |---|---|---|
 | RTX 5090, 32 GB | `--batch 80` | — |
-| Half an RTX PRO 6000, 48 GB | `--batch 192` | `--batch 80` |
-| H100, 94 GB | `--batch 512` | `--batch 384` |
+| RTX PRO 6000, 96 GB | `--batch 256` | `--batch 256` |
+| H100, 94 GB | `--batch 384` | `--batch 384` |
 
 Write one passage per line in `requests.jsonl`. The `id` names the output file and `seed` is optional:
 
