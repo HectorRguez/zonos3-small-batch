@@ -34,10 +34,6 @@ https://github.com/user-attachments/assets/52a46d1d-6087-48df-b425-39f1598fc2b6
   </picture>
 </p>
 
-<sub>Multiples of real time on the same 1-hour *Moby-Dick* excerpt (361 passages, NVFP4 weights, `keep2` vocoder). On the H100 NVL (94 GB) and RTX PRO 6000 Workstation Edition (96 GB), pruned and full NVFP4 weights match in speed (~403–404× and ~231–233×).</sub>
-
-Longer jobs run faster because the batch stays full for more of the run.
-
 ## Quickstart
 
 You need Linux, NVIDIA driver 570 or newer, about 35 GB of disk and one of these:
