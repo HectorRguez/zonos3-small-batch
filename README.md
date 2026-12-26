@@ -84,10 +84,6 @@ Each passage becomes `out/<id>.wav` (44.1 kHz mono, 16-bit). One JSON line per f
 - **Half the recurrent state.** Most layers keep a large per-passage state, stored in fp16 instead of fp32. That is faster and fits more passages.
 - **Whole-clip vocoder.** Audio is decoded once per finished passage, in batches, while the model keeps going.
 
-## Development
-
-`pytest tests/` needs no GPU and does not cover the GPU kernels. `python -m zonos3_small_batch.bench --help` lists the GPU benchmarks.
-
 ## License
 
 MIT (see [`LICENSE`](LICENSE)). Zyphra's engine and kernels are Apache-2.0, and `gdn_fast.py` is a rewrite of its GDN kernel. The model weights carry the licenses on their model cards.
