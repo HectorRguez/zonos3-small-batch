@@ -68,45 +68,6 @@ The first run downloads the weights and compiles kernels, which takes minutes. L
 
 Each passage becomes `out/<id>.wav` (44.1 kHz mono, 16-bit). One JSON line per finished file goes to stdout, and the last line sums up the run.
 
-### Without Docker
-
-```bash
-git clone https://github.com/HectorRguez/zonos3-small-batch.git && cd zonos3-small-batch
-git clone https://github.com/Zyphra/ZONOS3-Small.git
-git -C ZONOS3-Small checkout afdf4d000d1423b11fca777fa0a9ed2958ef740c   # the commit the image pins
-uv venv --python 3.12 .venv && source .venv/bin/activate
-uv pip install --index-url https://download.pytorch.org/whl/cu128 \
-  --extra-index-url https://pypi.org/simple --index-strategy unsafe-best-match \
-  -e ./ZONOS3-Small -e ".[dev]" hf_transfer
-```
-
-This installs the `zonos3-small-batch` command, with the same options. It keeps its caches in `~/.cache/zonos3`.
-
-### From Python
-
-```python
-from pathlib import Path
-from zonos3_small_batch import BatchEngine
-
-cache = Path.home() / ".cache/zonos3"
-engine = BatchEngine(
-    artifact="HectorRguez/ZONOS3-Small-TTS-Pruned-42B-NVFP4",
-    voice="narrator.wav", ref_text="The words spoken in narrator.wav.", language="en",
-    zac_variant="keep2", max_batch=80,
-    nvfp4_cache_path=cache / "lm_experts_nvfp4_repacked.safetensors",
-    voice_cache_dir=cache / "voice_cache",
-)
-stats = engine.run(
-    [{"id": "0001", "input": "Call me Ishmael."}],
-    "out",
-    on_result=lambda ev: print(ev["path"], ev["audio_s"]),
-    sort_by_length=True,
-)
-engine.set_voice("other.wav", ref_text="The words spoken in other.wav.")  # no model reload
-```
-
-Like the command, `BatchEngine` loads the full weights unless you pass `artifact`. Unlike it, it defaults to 128 slots, no disk caches and no sorting.
-
 ## How it works
 
 <p>
