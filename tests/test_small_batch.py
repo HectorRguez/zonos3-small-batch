@@ -305,6 +305,52 @@ def test_vocoder_retries_once_after_running_out_of_memory(monkeypatch):
         dec.decode_batch(clips)
 
 
+def test_vocoder_prepends_and_trims_silence_left_context(monkeypatch):
+    """Left-context silence frames are prepended before trunk decode and trimmed cleanly after synthesize."""
+    from zonos3_small_batch.codec_fast import FRAME_HOP_SAMPLES
+
+    monkeypatch.setattr(torch.cuda, "device", lambda dev: contextlib.nullcontext())
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: contextlib.nullcontext())
+
+    seen_codes: list[torch.Tensor] = []
+
+    class FakeModel:
+        def decode_trunk(self, codes):
+            seen_codes.append(codes.clone())
+            # [B, 1, T] where each frame carries its first codebook id
+            return codes[:, :1, :].to(torch.float32)
+
+        def synthesize(self, hidden):
+            # Repeat each frame's marker across FRAME_HOP_SAMPLES so trimming can be verified sample-for-sample
+            return hidden[:, 0, :].repeat_interleave(FRAME_HOP_SAMPLES, dim=1)
+
+    dec = FastZacDecoder.__new__(FastZacDecoder)
+    dec.device = torch.device("cpu")
+    dec.stream = SimpleNamespace(synchronize=lambda: None)
+    dec.max_batch_frames = 256
+    dec.headroom_gain = 1.0
+    dec.left_context_frames = 15
+    dec._silence_frame = torch.arange(10, 20, dtype=torch.long).view(10, 1)
+    dec._trunk_graphs, dec._eager_seen, dec._max_graphs, dec._graph_pool = {}, set(), 0, None
+    dec.model = FakeModel()
+
+    # Use torch.empty(..., pin_memory=False) on CPU without CUDA
+    orig_empty = torch.empty
+    monkeypatch.setattr(torch, "empty", lambda *a, **kw: orig_empty(*a, **{k: v for k, v in kw.items() if k != "pin_memory"}))
+
+    c1 = torch.full((N_CODEBOOKS, 10), 77, dtype=torch.long)
+    c2 = torch.full((N_CODEBOOKS, 60), 88, dtype=torch.long)  # 60 + 15 = 75 -> snaps to bucket 96!
+    outs = dec.decode_batch([c1, c2])
+
+    assert [len(w) for w in outs] == [10 * FRAME_HOP_SAMPLES, 60 * FRAME_HOP_SAMPLES]
+    assert (outs[0] == 77.0).all() and (outs[1] == 88.0).all()
+    assert [tuple(t.shape) for t in seen_codes] == [(1, 10, 64), (1, 10, 96)]
+    assert (seen_codes[0][0, :, :15] == dec._silence_frame).all()
+    assert (seen_codes[0][0, :, 15:25] == 77).all()
+    assert (seen_codes[1][0, :, :15] == dec._silence_frame).all()
+    assert (seen_codes[1][0, :, 15:75] == 88).all()
+
+
 def test_lm_capture_waits_for_a_vocoder_capture(monkeypatch):
     """CUDA refuses the LM's device-wide synchronize while the vocoder thread is capturing a graph."""
     capturing, synced_while_capturing = threading.Event(), []

@@ -34,6 +34,10 @@ CAPTURE_LOCK = threading.Lock()
 
 # Padded clip lengths in frames
 VOCODER_LENGTH_BUCKETS = (64, 96, 128, 192, 256, 320, 384, 512, 768, 1024)
+# Prepending 1.0 s (15 frames at 15 Hz) of ZAC silence codes before causal decoding eliminates
+# cold-start iSTFT phase dispersion on utterance onsets; the leading 15 * 2940 samples are trimmed.
+DEFAULT_LEFT_CONTEXT_FRAMES = 15
+FRAME_HOP_SAMPLES = 2940
 
 
 def snap_vocoder_length(frames: int) -> int:
@@ -135,6 +139,13 @@ def load_flex_decoder(decoder_file: str | Path, device: torch.device | str):
         layer_counts = infer_stage_layer_counts(keys)
         state = {name: f.read(name).to(device) for name in keys}
         headroom_db = float(f.metadata.get("headroom_db", "3.0"))
+        raw_silence = f.metadata.get("silence_frame")
+    if raw_silence is not None:
+        silence_frame = tuple(int(v) for v in json.loads(raw_silence))
+    else:
+        from zonos3.codec.from_hf import SILENCE_FRAME
+
+        silence_frame = tuple(int(v) for v in SILENCE_FRAME)
 
     specs = tuple(
         replace(spec, layer_count=lc)
@@ -147,6 +158,7 @@ def load_flex_decoder(decoder_file: str | Path, device: torch.device | str):
     dec.load_state_dict(state, strict=True, assign=True)
     dec = dec.eval()
     dec.headroom_db = headroom_db
+    dec.silence_frame = silence_frame
     dec.uses_fused_trunk = is_kernel_device(dec.to_external_kernel)
     return dec, layer_counts
 
@@ -154,18 +166,28 @@ def load_flex_decoder(decoder_file: str | Path, device: torch.device | str):
 class FastZacDecoder:
     """Offline whole-clip batched ZAC-1 decoder on a dedicated CUDA stream with trunk CUDA graphs."""
 
+    left_context_frames: int = 0
+    _silence_frame: torch.Tensor | None = None
+
     def __init__(
         self,
         decoder_file: str | Path,
         device: torch.device | str = "cuda:0",
         *,
         max_batch_frames: int = 3072,
+        left_context_frames: int = DEFAULT_LEFT_CONTEXT_FRAMES,
     ):
         self.device = torch.device(device)
         self.model, self.layer_counts = load_flex_decoder(decoder_file, self.device)
         self.headroom_gain = float(10.0 ** (-self.model.headroom_db / 20.0))
         self.stream = torch.cuda.Stream(self.device)
         self.max_batch_frames = max_batch_frames
+        self.left_context_frames = max(0, int(left_context_frames))
+        self._silence_frame = (
+            torch.tensor(self.model.silence_frame, dtype=torch.long, device=self.device).view(10, 1)
+            if self.left_context_frames > 0
+            else None
+        )
         self._graph_pool = torch.cuda.graph_pool_handle()
         self._trunk_graphs: dict[tuple[int, int], tuple[torch.cuda.CUDAGraph, torch.Tensor, torch.Tensor]] = {}
         self._eager_seen: set[tuple[int, int]] = set()
@@ -249,9 +271,10 @@ class FastZacDecoder:
 
         Every clip needs at least one frame.
         """
+        ctx = self.left_context_frames
         by_bucket: dict[int, list[int]] = {}
         for i, c in enumerate(clips):
-            by_bucket.setdefault(snap_vocoder_length(int(c.shape[-1])), []).append(i)
+            by_bucket.setdefault(snap_vocoder_length(int(c.shape[-1]) + ctx), []).append(i)
 
         results: list[torch.Tensor] = [None] * len(clips)
         with torch.cuda.device(self.device), torch.cuda.stream(self.stream):
@@ -275,11 +298,16 @@ class FastZacDecoder:
         return results
 
     def _decode_group(self, clips: list[torch.Tensor], t_pad: int, as_pcm16: bool) -> list[torch.Tensor]:
-        """Decode clips of at most `t_pad` frames as one padded batch."""
+        """Decode clips of at most `t_pad` frames (including left context) as one padded batch."""
+        ctx = self.left_context_frames
         lens = [int(c.shape[-1]) for c in clips]
         batch_codes = torch.zeros((len(clips), 10, t_pad), dtype=torch.long, device=self.device)
         for row, (c, flen) in enumerate(zip(clips, lens)):
-            batch_codes[row, :, :flen] = c
+            if ctx > 0:
+                batch_codes[row, :, :ctx] = self._silence_frame
+                batch_codes[row, :, ctx : ctx + flen] = c
+            else:
+                batch_codes[row, :, :flen] = c
 
         hidden = self._decode_trunk_graphed(batch_codes)
         steps_per_frame = int(hidden.shape[-1]) // t_pad
@@ -289,11 +317,13 @@ class FastZacDecoder:
         for row, flen in enumerate(lens):
             by_exact.setdefault(flen, []).append(row)
 
+        trim_samples = ctx * FRAME_HOP_SAMPLES
         slices: list[torch.Tensor] = [None] * len(clips)
         for flen, rows in by_exact.items():
-            wave = self.model.synthesize(hidden[rows, :, : flen * steps_per_frame]) * self.headroom_gain
+            eff_len = flen + ctx
+            wave = self.model.synthesize(hidden[rows, :, : eff_len * steps_per_frame]) * self.headroom_gain
             for sub_r, row in enumerate(rows):
-                slices[row] = wave[sub_r]
+                slices[row] = wave[sub_r, trim_samples:] if trim_samples else wave[sub_r]
 
         packed = torch.cat(slices)
         if as_pcm16:
