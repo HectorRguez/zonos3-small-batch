@@ -14,9 +14,9 @@ https://github.com/user-attachments/assets/cb84841b-1640-4f8c-bff2-9d714452b1d8
 
 <p>
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/throughput-dark.svg?v=5" />
-    <source media="(prefers-color-scheme: light)" srcset="assets/throughput-light.svg?v=5" />
-    <img alt="Synthesis speed on a 10-hour job as a multiple of real time (NVFP4). Full 61B (NVFP4): H100, 94 GB, batch 1024: 729x; RTX PRO 6000, 96 GB, batch 512: 346x; RTX 5090, 32 GB: does not fit in 32 GB. Pruned 42.5B (NVFP4): H100, 94 GB, batch 1024: 731x; RTX PRO 6000, 96 GB, batch 512: 347x; RTX 5090, 32 GB, batch 80: 166x." src="assets/throughput-light.svg?v=5" width="100%" />
+    <source media="(prefers-color-scheme: dark)" srcset="assets/throughput-dark.svg?v=6" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/throughput-light.svg?v=6" />
+    <img alt="Synthesis speed on a 10-hour job as a multiple of real time (NVFP4). Full 61B (NVFP4): H100, 94 GB, batch 1024: 530x; RTX PRO 6000, 96 GB, batch 512, measured with the smaller keep2 vocoder: 346x; RTX 5090, 32 GB: does not fit in 32 GB. Pruned 42.5B (NVFP4): H100, 94 GB, batch 1024: 532x; RTX PRO 6000, 96 GB, batch 512, measured with the smaller keep2 vocoder: 347x; RTX 5090, 32 GB, batch 48: 128x." src="assets/throughput-light.svg?v=6" width="100%" />
   </picture>
 </p>
 
@@ -26,11 +26,11 @@ You need Linux, NVIDIA driver 570 or newer, about 35 GB of disk and one of these
 
 | GPU | Pruned 42.5B (NVFP4) | Full 61B (NVFP4) |
 |---|---|---|
-| RTX 5090, 32 GB | `--batch 80` | — |
+| RTX 5090, 32 GB | `--batch 48 --kv-pages 224` | — |
 | RTX PRO 6000, 96 GB | `--batch 512` | `--batch 512` |
 | H100, 94 GB | `--batch 1024 --kv-pages 5632` | `--batch 1024 --kv-pages 5632` |
 
-`--kv-pages` caps the KV cache. Without it, a batch of 1024 can run out of memory.
+`--kv-pages` caps the KV cache. Without it, these batches can fail to start or run out of memory. The RTX 5090 setting leaves almost no memory free: if it runs out, use `--batch 24` without `--kv-pages`.
 
 Write one passage per line in `requests.jsonl`. The `id` names the output file and `seed` is optional:
 
@@ -45,9 +45,9 @@ Then build the image and run it from the folder that holds `narrator.wav` and `r
 docker build -t zonos3-small-batch .
 
 docker run --rm --gpus all -v /path/to/cache:/cache -v "$(pwd):/work" \
-  zonos3-small-batch --artifact HectorRguez/ZONOS3-Small-TTS-Pruned-42B-NVFP4 --batch 80 \
+  zonos3-small-batch --artifact HectorRguez/ZONOS3-Small-TTS-Pruned-42B-NVFP4 --batch 48 --kv-pages 224 \
   --voice narrator.wav --ref-text "The words spoken in narrator.wav." \
-  --language en --zac keep2 --out-dir out requests.jsonl
+  --language en --out-dir out requests.jsonl
 ```
 
 Keep `--artifact`: without it, the command downloads the full weights, which do not fit a 32 GB card.
