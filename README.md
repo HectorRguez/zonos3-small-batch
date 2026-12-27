@@ -8,13 +8,7 @@ The pruned NVFP4 checkpoint on Hugging Face drops the experts that only chat and
 
 ## Samples
 
-https://github.com/user-attachments/assets/b3c1a531-7018-4594-a0d8-5399e528c3fb
-
-https://github.com/user-attachments/assets/14804b30-9308-4fa5-8c76-05c22a9447ea
-
-https://github.com/user-attachments/assets/c3630df5-2016-4d56-bd85-3ad8ff0c7202
-
-https://github.com/user-attachments/assets/52a46d1d-6087-48df-b425-39f1598fc2b6
+https://github.com/user-attachments/assets/cb84841b-1640-4f8c-bff2-9d714452b1d8
 
 ## Performance
 
