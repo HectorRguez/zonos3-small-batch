@@ -68,4 +68,4 @@ The first run downloads the weights and compiles kernels, which takes minutes. L
 
 ## License
 
-MIT (see [`LICENSE`](LICENSE)). Zyphra's engine and kernels are Apache-2.0, and `gdn_fast.py` is a rewrite of its GDN kernel. The model weights carry the licenses on their model cards.
+MIT (see [`LICENSE`](LICENSE)). Zyphra's engine and kernels are Apache-2.0.
