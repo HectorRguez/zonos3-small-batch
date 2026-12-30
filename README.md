@@ -48,11 +48,7 @@ docker run --rm --gpus all -v /path/to/cache:/cache -v "$(pwd):/work" \
   --language en --out-dir out requests.jsonl
 ```
 
-Keep `--artifact`: without it, the command downloads the full weights, which do not fit a 32 GB card.
-
-The first run downloads the weights and compiles kernels, which takes minutes. Later runs reuse `/cache` and start in seconds.
-
-Each passage becomes `out/<id>.wav` (44.1 kHz mono, 16-bit). One JSON line per finished file goes to stdout, and the last line sums up the run.
+The first run downloads the weights and compiles kernels, which takes minutes. Later runs reuse `/cache` and start in seconds. Each passage becomes `out/<id>.wav` (44.1 kHz mono, 16-bit).
 
 ## How it works
 
