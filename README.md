@@ -22,8 +22,6 @@ https://github.com/user-attachments/assets/cb84841b-1640-4f8c-bff2-9d714452b1d8
 
 ## Quickstart
 
-You need Linux, NVIDIA driver 570 or newer, about 35 GB of disk and one of these:
-
 | GPU | Pruned 42.5B (NVFP4) | Full 61B (NVFP4) |
 |---|---|---|
 | RTX 5090, 32 GB | `--batch 48 --kv-pages 224` | — |
